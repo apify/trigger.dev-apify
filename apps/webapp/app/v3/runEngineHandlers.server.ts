@@ -1,4 +1,5 @@
 import type { CompleteBatchResult, EventBusEventArgs } from "@internal/run-engine";
+import { SnapshotReadUnavailableError, SnapshotWriteUnavailableError } from "@internal/run-store";
 import { SpanKind } from "@internal/tracing";
 import { tryCatch } from "@trigger.dev/core/utils";
 import { createJsonErrorObject, sanitizeError, TaskRunErrorCodes } from "@trigger.dev/core/v3";
@@ -21,6 +22,10 @@ import { logger } from "~/services/logger.server";
 import { updateMetadataService } from "~/services/metadata/updateMetadataInstance.server";
 import { reportInvocationUsage } from "~/services/platform.v3.server";
 import { publishChangeRecord } from "~/services/realtime/runChangeNotifierInstance.server";
+import {
+  enqueueSessionRunCompletionCheck,
+  type SessionRunOutcome,
+} from "~/services/realtime/sessionRunCompletion.server";
 import { MetadataTooLargeError } from "~/utils/packets";
 import { QueueSizeLimitExceededError } from "~/v3/services/common.server";
 import { TriggerTaskService } from "~/v3/services/triggerTask.server";
@@ -29,8 +34,10 @@ import { tracer } from "~/v3/tracer.server";
 import { createExceptionPropertiesFromError } from "./eventRepository/common.server";
 import { getEventRepositoryForStore, recordRunDebugLog } from "./eventRepository/index.server";
 import { roomFromFriendlyRunId, socketIo } from "./handleSocketIo.server";
+import { shouldReportAttemptInvocation } from "./invocationUsage.server";
 import { engine } from "./runEngine.server";
 import { runStore } from "./runStore.server";
+import { enqueueRunSnapshotTag } from "./services/runSnapshotTagInstance.server";
 import { mintAnchoredRunFriendlyId } from "~/v3/runOpsMigration/mintAnchoredRunFriendlyId.server";
 import { isSplitEnabled } from "~/v3/runOpsMigration/splitMode.server";
 import { PerformTaskRunAlertsService } from "./services/alerts/performTaskRunAlerts.server";
@@ -41,6 +48,27 @@ import {
   readRunForEventOrThrow,
   type EventReadDeps,
 } from "./runEngineHandlersShared.server";
+
+/**
+ * An agent run that ended may leave a message on its session's `.in` that it never read: queue the
+ * check for it. Not awaited: it never throws and must not delay the run's event. Only succeeded and
+ * failed runs call this; a cancel means stop, and an expired run never started. The outcome rides
+ * in the job because a failed run is treated differently: one that died inside a turn is not
+ * continued (its user got no feedback and a retry can fail the same way, so the next message from
+ * the user starts a run). An error inside a turn never reaches here: chat.agent catches it, writes
+ * an error and a turn-complete, and keeps the run alive.
+ */
+function queueSessionContinuationCheck(
+  taskRun: { id: string; createdAt: Date; annotations: unknown },
+  environmentId: string,
+  outcome: SessionRunOutcome
+) {
+  void enqueueSessionRunCompletionCheck({
+    run: { id: taskRun.id, createdAt: taskRun.createdAt, annotations: taskRun.annotations },
+    environmentId,
+    outcome,
+  });
+}
 
 export function registerRunEngineEventBusHandlers() {
   // Resolve the split-mode gate ONCE at registration scope (never per-event).
@@ -76,6 +104,9 @@ export function registerRunEngineEventBusHandlers() {
           // the native backend is disabled.
           runTags: true,
           batchId: true,
+          workerQueue: true,
+          // Lets the session continuation check skip every run that is not an agent run.
+          annotations: true,
         },
         await eventReadDeps()
       )
@@ -95,6 +126,13 @@ export function registerRunEngineEventBusHandlers() {
       tags: taskRun.runTags,
       batchId: taskRun.batchId,
       updatedAtMs: run.updatedAt.getTime(),
+    });
+
+    queueSessionContinuationCheck(taskRun, environment.id, "succeeded");
+    void enqueueRunSnapshotTag({
+      id: taskRun.id,
+      organizationId: taskRun.organizationId ?? organization.id,
+      workerQueue: taskRun.workerQueue,
     });
 
     const eventRepository = await getEventRepositoryForStore(
@@ -118,7 +156,9 @@ export function registerRunEngineEventBusHandlers() {
   });
 
   // Handle alerts
-  engine.eventBus.on("runFailed", async ({ time, run }) => {
+  engine.eventBus.on("runFailed", async ({ time, run, suppressAlerts }) => {
+    // A never-run duplicate child retired by the waitpoint store is not a task failure.
+    if (suppressAlerts) return;
     try {
       await PerformTaskRunAlertsService.enqueue(run.id);
     } catch (error) {
@@ -158,6 +198,9 @@ export function registerRunEngineEventBusHandlers() {
           // the native backend is disabled).
           runTags: true,
           batchId: true,
+          workerQueue: true,
+          // Lets the session continuation check skip every run that is not an agent run.
+          annotations: true,
         },
         await eventReadDeps()
       )
@@ -177,6 +220,13 @@ export function registerRunEngineEventBusHandlers() {
       tags: taskRun.runTags,
       batchId: taskRun.batchId,
       updatedAtMs: run.updatedAt.getTime(),
+    });
+
+    queueSessionContinuationCheck(taskRun, environment.id, "failed");
+    void enqueueRunSnapshotTag({
+      id: taskRun.id,
+      organizationId: taskRun.organizationId ?? organization.id,
+      workerQueue: taskRun.workerQueue,
     });
 
     const eventRepository = await getEventRepositoryForStore(
@@ -491,6 +541,7 @@ export function registerRunEngineEventBusHandlers() {
           // the native backend is disabled).
           runTags: true,
           batchId: true,
+          workerQueue: true,
         },
         await eventReadDeps()
       )
@@ -510,6 +561,12 @@ export function registerRunEngineEventBusHandlers() {
       tags: taskRun.runTags,
       batchId: taskRun.batchId,
       updatedAtMs: run.updatedAt.getTime(),
+    });
+
+    void enqueueRunSnapshotTag({
+      id: taskRun.id,
+      organizationId: taskRun.organizationId ?? organization.id,
+      workerQueue: taskRun.workerQueue,
     });
 
     const eventRepository = await getEventRepositoryForStore(
@@ -586,7 +643,7 @@ export function registerRunEngineEventBusHandlers() {
   engine.eventBus.on("runAttemptStarted", async (event) => {
     const { run, organization } = event;
 
-    if (run.attemptNumber !== 1 || run.baseCostInCents <= 0) {
+    if (!shouldReportAttemptInvocation(run)) {
       return;
     }
 
@@ -802,7 +859,16 @@ export function setupBatchQueueCallbacks() {
 
   // Item processing callback - creates a run for each batch item
   engine.setBatchProcessItemCallback(
-    async ({ batchId, friendlyId, itemIndex, item, meta, attempt, isFinalAttempt }) => {
+    async ({
+      batchId,
+      friendlyId,
+      itemIndex,
+      item,
+      meta,
+      attempt,
+      isFinalAttempt,
+      isFinalInfrastructureAttempt,
+    }) => {
       return tracer.startActiveSpan(
         "batch.processItem",
         {
@@ -1007,6 +1073,42 @@ export function setupBatchQueueCallbacks() {
               };
             }
 
+            // A snapshot store outage says nothing about the item, so it retries on the batch
+            // queue's larger infrastructure attempt budget instead of being failed for good.
+            const snapshotStoreUnavailable = isSnapshotStoreUnavailableError(error);
+            if (snapshotStoreUnavailable) {
+              span.setAttribute("batch.result.error_class", "snapshot_store_unavailable");
+
+              if (!isFinalInfrastructureAttempt) {
+                logger.warn(
+                  "[BatchQueue] Batch item trigger hit a snapshot store outage, retrying",
+                  {
+                    batchId,
+                    friendlyId,
+                    itemIndex,
+                    task: item.task,
+                    environmentId: meta.environmentId,
+                    attempt,
+                    error: errorMessage,
+                  }
+                );
+
+                span.setAttribute("batch.result.error", errorMessage);
+                span.end();
+
+                return {
+                  success: false as const,
+                  error: errorMessage,
+                  errorCode: "TRIGGER_ERROR",
+                  infrastructureRetry: true,
+                };
+              }
+            }
+
+            const failureMessage = snapshotStoreUnavailable
+              ? `Snapshot store unavailable after ${attempt} attempts: ${errorMessage}`
+              : errorMessage;
+
             logger.error("[BatchQueue] Failed to trigger batch item", {
               batchId,
               friendlyId,
@@ -1028,7 +1130,7 @@ export function setupBatchQueueCallbacks() {
                 environment,
                 payload: item.payload,
                 payloadType: item.payloadType as string,
-                errorMessage,
+                errorMessage: failureMessage,
                 parentRunId: meta.parentRunId,
                 resumeParentOnCompletion: meta.resumeParentOnCompletion,
                 batch: { id: batchId, index: itemIndex },
@@ -1050,7 +1152,7 @@ export function setupBatchQueueCallbacks() {
 
             return {
               success: false as const,
-              error: errorMessage,
+              error: failureMessage,
               errorCode: "TRIGGER_ERROR",
             };
           }
@@ -1068,11 +1170,30 @@ export function setupBatchQueueCallbacks() {
       newWriter: runOpsNewPrismaClient,
       legacyWriter: runOpsLegacyPrismaClient,
       shards: runOpsShardHandles,
-      tryCompleteBatch: (batchId) => engine.tryCompleteBatch({ batchId }),
+      tryCompleteBatch: (batchId, organizationId) =>
+        engine.tryCompleteBatch({ batchId, organizationId }),
     });
   });
 
   logger.info("BatchQueue callbacks configured");
+}
+
+/**
+ * A transient snapshot store (MemoryDB) outage surfaced by the trigger. Errors are rethrown unwrapped
+ * from the engine through TriggerTaskService. Expired state is permanent (`retriable: false`), so it
+ * is not one. Neither is a write that failed in its finalize phase: the Postgres transaction had
+ * already committed, so the child run row may exist even though it was never enqueued, and every
+ * retry triggers it again under a fresh run id. Those keep the regular attempt budget.
+ */
+function isSnapshotStoreUnavailableError(error: unknown): boolean {
+  if (error instanceof SnapshotWriteUnavailableError && error.phase === "finalize") {
+    return false;
+  }
+  return (
+    (error instanceof SnapshotReadUnavailableError ||
+      error instanceof SnapshotWriteUnavailableError) &&
+    error.retriable
+  );
 }
 
 /**

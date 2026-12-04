@@ -9,7 +9,7 @@ You can complete a token using the SDK or by making a POST request to the token'
 
 <Note>
   If you're waiting for data from an [input stream](/tasks/streams#input-streams), use
-  [`inputStream.wait()`](/tasks/streams#wait--suspend-until-data-arrives) instead — it uses
+  [`inputStream.wait()`](/tasks/streams#wait-—-suspend-until-data-arrives) instead — it uses
   waitpoint tokens internally but provides a simpler API with full type safety from your stream
   definition.
 </Note>
@@ -56,6 +56,8 @@ await wait.completeToken<ApprovalToken>(tokenId, {
   status: "approved",
 });
 ```
+
+Outside a task, the SDK authenticates with the secret key in `TRIGGER_SECRET_KEY` by default. A key with [custom access](/apikeys/custom-access) needs **Waitpoints: Read & write** to create and complete tokens. The **Waitpoints only** [preset](/apikeys#access-presets) is the narrowest key that works.
 
 ## Completing from the browser
 
@@ -135,7 +137,7 @@ Create a waitpoint token.
 The `createToken` function accepts an object with the following properties:
 
 <ParamField query="timeout" type="string" optional>
-  The maximum amount of time to wait for the token to be completed. Defaults to "10m".
+  The maximum amount of time to wait for the token to be completed. If omitted, the token has no timeout. Accepts a duration string like `"30s"` or `"4w"`, or a `Date`.
 </ParamField>
 
 <ParamField query="idempotencyKey" type="string" optional>
@@ -144,7 +146,7 @@ The `createToken` function accepts an object with the following properties:
 </ParamField>
 
 <ParamField query="idempotencyKeyTTL" type="string" optional>
-  The time to live for the idempotency key. Defaults to "1h".
+  The time to live for the idempotency key. If omitted, the key does not expire.
 </ParamField>
 
 <ParamField query="tags" type="string[]" optional>
@@ -380,7 +382,7 @@ The `listTokens` function accepts an object with the following properties:
 </ParamField>
 
 <ParamField query="period" type="string" optional>
-  The period to filter by. Can be one of: `1h`, `1d`, `7d`, `30d`.
+  The period to filter by, as a duration string such as `1h`, `1d`, `7d` or `30d`.
 </ParamField>
 
 <ParamField query="from" type="Date | number" optional>

@@ -1,6 +1,8 @@
 import { ApiClient, type GitMeta } from "@trigger.dev/core/v3";
 import { CliApiClient } from "../apiClient.js";
+import { environmentFromApiKey } from "../deploy/environment.js";
 import { readAuthConfigProfile } from "./configFiles.js";
+import { knownUserGeneration, rememberUserId } from "./knownUser.js";
 import { logger } from "./logger.js";
 
 export type LoginResultOk = {
@@ -16,11 +18,19 @@ export type LoginResultOk = {
   };
 };
 
+/**
+ * The API's error code when a CLI login token stopped working after going unused; logging in
+ * again fixes it. Must match `CLI_LOGIN_EXPIRED` in @trigger.dev/plugins, which the CLI doesn't
+ * depend on.
+ */
+export const CLI_LOGIN_EXPIRED_CODE = "cli_login_expired";
+
 export type LoginResult =
   | LoginResultOk
   | {
       ok: false;
       error: string;
+      errorCode?: string | null;
       auth?: {
         apiUrl: string;
         accessToken: string;
@@ -28,21 +38,31 @@ export type LoginResult =
       };
     };
 
-export async function isLoggedIn(profile: string = "default"): Promise<LoginResult> {
+export async function isLoggedIn(
+  profile: string = "default",
+  deps: {
+    readProfile?: typeof readAuthConfigProfile;
+    whoAmI?: (apiUrl: string, accessToken: string) => ReturnType<CliApiClient["whoAmI"]>;
+    signal?: AbortSignal;
+  } = {}
+): Promise<LoginResult> {
+  const generation = knownUserGeneration();
   try {
-    const config = readAuthConfigProfile(profile);
+    const config = (deps.readProfile ?? readAuthConfigProfile)(profile);
 
     if (!config?.accessToken || !config?.apiUrl) {
       return { ok: false as const, error: "You must login first" };
     }
 
-    const apiClient = new CliApiClient(config.apiUrl, config.accessToken);
-    const userData = await apiClient.whoAmI();
+    const userData = await (
+      deps.whoAmI ?? ((url, token) => new CliApiClient(url, token).whoAmI(undefined, deps.signal))
+    )(config.apiUrl, config.accessToken);
 
     if (!userData.success) {
       return {
         ok: false as const,
         error: userData.error,
+        errorCode: userData.errorCode,
         auth: {
           apiUrl: config.apiUrl,
           accessToken: config.accessToken,
@@ -50,6 +70,8 @@ export async function isLoggedIn(profile: string = "default"): Promise<LoginResu
         },
       };
     }
+
+    rememberUserId(userData.data.userId, config.apiUrl, generation);
 
     return {
       ok: true as const,
@@ -85,6 +107,14 @@ export async function getProjectClient(options: GetEnvOptions) {
     `Initializing ${options.env} environment for project ${options.projectRef}`,
     options.apiUrl
   );
+
+  const apiKeyEnv = environmentFromApiKey(options.accessToken);
+  if (apiKeyEnv && apiKeyEnv !== options.env) {
+    logger.error(
+      `TRIGGER_ACCESS_TOKEN is a ${apiKeyEnv} API key, but the command targets ${options.env}. Pass --env ${apiKeyEnv}, or use a ${options.env} API key.`
+    );
+    return;
+  }
 
   const apiClient = new CliApiClient(options.apiUrl, options.accessToken);
 

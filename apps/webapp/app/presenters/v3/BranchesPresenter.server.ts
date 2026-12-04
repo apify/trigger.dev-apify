@@ -1,8 +1,5 @@
 import { classifyPreviewBranch } from "~/utils/previewAutoArchive";
-import {
-  previewBranchActivity,
-  isPreviewAutoArchiveEnabled,
-} from "~/services/previewAutoArchive.server";
+import { previewBranchActivity } from "~/services/previewAutoArchive.server";
 import { GitMeta } from "@trigger.dev/core/v3";
 import { DEFAULT_DEV_BRANCH } from "@trigger.dev/core/v3/utils/gitBranch";
 import { type RuntimeEnvironmentType } from "@trigger.dev/database";
@@ -15,6 +12,7 @@ import { getCurrentPlan, getPlans } from "~/services/platform.v3.server";
 import { checkBranchLimit } from "~/services/upsertBranch.server";
 import { devPresence } from "./DevPresence.server";
 import { sortEnvironments } from "~/utils/environmentSort";
+import { gitRemoteToHttpsUrl } from "~/utils/gitRemoteUrl";
 import {
   type BranchableEnvironmentToken,
   type BranchableEnvironmentType,
@@ -113,7 +111,6 @@ export class BranchesPresenter {
       select: {
         id: true,
         organizationId: true,
-        ...(envType === "PREVIEW" ? { organization: { select: { featureFlags: true } } } : {}),
       },
       where: {
         slug: projectSlug,
@@ -131,12 +128,7 @@ export class BranchesPresenter {
       throw new Error("Project not found");
     }
 
-    const autoArchiveAvailable =
-      envType === "PREVIEW" &&
-      (await isPreviewAutoArchiveEnabled(
-        this.#prismaClient,
-        project.organization?.featureFlags ?? null
-      ));
+    const autoArchiveAvailable = envType === "PREVIEW";
 
     const branchableEnvironment = await this.#prismaClient.runtimeEnvironment.findFirst({
       select: {
@@ -341,25 +333,9 @@ export function processGitMetadata(data: Prisma.JsonValue): GitMetaLinks | null 
     return null;
   }
 
-  // Clean the remote URL by removing any username/password and ensuring it's a proper GitHub URL
-  const cleanRemoteUrl = (() => {
-    try {
-      const url = new URL(parsed.data.remoteUrl);
-      // Remove any username/password from the URL
-      url.username = "";
-      url.password = "";
-      // Ensure we're using https
-      url.protocol = "https:";
-      // Remove any trailing .git
-      return url.toString().replace(/\.git$/, "");
-    } catch (_e) {
-      // If URL parsing fails, try to clean it manually
-      return parsed.data.remoteUrl
-        .replace(/^git@github\.com:/, "https://github.com/")
-        .replace(/^https?:\/\/[^@]+@/, "https://")
-        .replace(/\.git$/, "");
-    }
-  })();
+  // The repository's https URL, without credentials or a trailing .git
+  const cleanRemoteUrl = gitRemoteToHttpsUrl(parsed.data.remoteUrl);
+  if (!cleanRemoteUrl) return null;
 
   if (!parsed.data.commitRef || !parsed.data.commitSha) return null;
 

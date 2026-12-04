@@ -18,6 +18,9 @@ const rbacHolder = vi.hoisted(() => ({
 
 vi.mock("~/services/rbac.server", () => ({
   rbac: {
+    isUsingPlugin: async () => false,
+    removeFormerMemberRoles: async () => ({ ok: true }),
+    systemRoles: async () => null,
     getUserRole: async () => rbacHolder.currentRole,
     setUserRole: async (params: SetUserRoleParams) => {
       rbacHolder.setUserRoleCalls.push(params);
@@ -140,6 +143,49 @@ function devEnvKeys(apiKey: string, pkApiKey: string) {
 }
 
 describe("acceptInvite", () => {
+  postgresTest("records who invited the member and how they joined", async ({ prisma }) => {
+    prismaHolder.client = prisma;
+    const { acceptInvite } = await import("../app/models/member.server");
+
+    const { inviter, invitee, organization, invite } = await seedInviteFixture(prisma, {
+      activeProjectCount: 0,
+    });
+
+    await acceptInvite({
+      inviteId: invite.id,
+      organizationId: organization.id,
+      user: { id: invitee.id, email: invitee.email },
+    });
+
+    const member = await prisma.orgMember.findFirstOrThrow({
+      where: { userId: invitee.id, organizationId: organization.id },
+    });
+    expect(member).toMatchObject({ invitedById: inviter.id, joinMethod: "invite" });
+  });
+
+  postgresTest("leaves an existing membership's join details alone", async ({ prisma }) => {
+    prismaHolder.client = prisma;
+    const { acceptInvite } = await import("../app/models/member.server");
+
+    const { invitee, organization, invite } = await seedInviteFixture(prisma, {
+      activeProjectCount: 0,
+    });
+    await prisma.orgMember.create({
+      data: { userId: invitee.id, organizationId: organization.id, role: "MEMBER" },
+    });
+
+    await acceptInvite({
+      inviteId: invite.id,
+      organizationId: organization.id,
+      user: { id: invitee.id, email: invitee.email },
+    });
+
+    const member = await prisma.orgMember.findFirstOrThrow({
+      where: { userId: invitee.id, organizationId: organization.id },
+    });
+    expect(member).toMatchObject({ invitedById: null, joinMethod: null });
+  });
+
   postgresTest(
     "creates member and dev environments for active projects only (many projects)",
     { timeout: 60_000 },
@@ -285,30 +331,6 @@ describe("acceptInvite", () => {
   );
 
   postgresTest(
-    "applies the invite RBAC role when it creates the membership",
-    { timeout: 60_000 },
-    async ({ prisma }) => {
-      prismaHolder.client = prisma;
-      const { acceptInvite } = await import("../app/models/member.server");
-
-      const { invitee, organization, invite } = await seedInviteFixture(prisma, {
-        activeProjectCount: 1,
-        rbacRoleId: "role_admin",
-      });
-
-      await acceptInvite({
-        inviteId: invite.id,
-        organizationId: organization.id,
-        user: { id: invitee.id, email: invitee.email },
-      });
-
-      expect(rbacHolder.setUserRoleCalls).toEqual([
-        { userId: invitee.id, organizationId: organization.id, roleId: "role_admin" },
-      ]);
-    }
-  );
-
-  postgresTest(
     "does not apply the invite RBAC role to a member who already has a role",
     { timeout: 60_000 },
     async ({ prisma }) => {
@@ -341,72 +363,6 @@ describe("acceptInvite", () => {
         where: { id: invite.id },
       });
       expect(remainingInvite).toBeNull();
-
-      const member = await prisma.orgMember.findFirst({
-        where: { userId: invitee.id, organizationId: organization.id },
-      });
-      expect(member).not.toBeNull();
-    }
-  );
-
-  postgresTest(
-    "applies the invite RBAC role to an existing member who has no role assigned",
-    { timeout: 60_000 },
-    async ({ prisma }) => {
-      prismaHolder.client = prisma;
-      resetRbac({ ok: true }, null);
-      const { acceptInvite } = await import("../app/models/member.server");
-
-      const { invitee, organization, invite } = await seedInviteFixture(prisma, {
-        activeProjectCount: 1,
-        rbacRoleId: "role_admin",
-      });
-
-      await prisma.orgMember.create({
-        data: {
-          organizationId: organization.id,
-          userId: invitee.id,
-          role: "MEMBER",
-        },
-      });
-
-      await acceptInvite({
-        inviteId: invite.id,
-        organizationId: organization.id,
-        user: { id: invitee.id, email: invitee.email },
-      });
-
-      expect(rbacHolder.setUserRoleCalls).toEqual([
-        { userId: invitee.id, organizationId: organization.id, roleId: "role_admin" },
-      ]);
-    }
-  );
-
-  postgresTest(
-    "still joins the org when the RBAC role assignment is refused",
-    { timeout: 60_000 },
-    async ({ prisma }) => {
-      prismaHolder.client = prisma;
-      resetRbac({
-        ok: false,
-        error: "An organisation must have at least one Owner",
-        code: "last_owner",
-      });
-      const { acceptInvite } = await import("../app/models/member.server");
-
-      const { invitee, organization, invite } = await seedInviteFixture(prisma, {
-        activeProjectCount: 1,
-        rbacRoleId: "role_admin",
-      });
-
-      const { organization: joinedOrg } = await acceptInvite({
-        inviteId: invite.id,
-        organizationId: organization.id,
-        user: { id: invitee.id, email: invitee.email },
-      });
-
-      expect(joinedOrg.id).toBe(organization.id);
-      expect(rbacHolder.setUserRoleCalls).toHaveLength(1);
 
       const member = await prisma.orgMember.findFirst({
         where: { userId: invitee.id, organizationId: organization.id },

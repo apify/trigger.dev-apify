@@ -36,7 +36,7 @@ import { anthropic } from "@ai-sdk/anthropic";
 export const myChat = chat.agent({
   id: "my-chat",
   run: async ({ messages, signal, streamText }) =>
-    streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal }),
+    streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal }),
 });
 ```
 
@@ -55,7 +55,7 @@ export const myChat = chat.agent({
   id: "my-chat",
   storage: myTranscriptStorage,
   run: async ({ messages, signal, streamText }) =>
-    streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal }),
+    streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal }),
 });
 ```
 
@@ -64,7 +64,7 @@ Reasons to:
 - **Your database is the source of truth.** History lives next to the rest of your data, queryable, backed up, and deletable on your terms.
 - **Cheaper writes on long chats.** A row-per-message store writes only what changed on a turn instead of rewriting the whole conversation.
 - **Render history in one query** from your own tables, the same `load` the runtime uses.
-- **Own the model's context** for branching, trust boundaries, or rollback (see [Owning the model's context](#owning-the-models-context)).
+- **Own the model's context** for branching, trust boundaries, or rollback (see [Owning the model's context](#owning-the-model’s-context)).
 
 The runtime drives the storage. You never decide when to write, what a regenerate means for your rows, or how a crash mid-answer is recovered. Those decisions are the same for every backend, so they live in the runtime; your job is to store what it hands you and give it back.
 
@@ -112,7 +112,7 @@ type TranscriptChange =
   | { op: "state"; value: unknown | null };
 ```
 
-`load` returns the conversation. `save` records a change to it. `loadContext` is optional and covered [below](#owning-the-models-context). All the types are exported from `@trigger.dev/sdk/ai`.
+`load` returns the conversation. `save` records a change to it. `loadContext` is optional and covered [below](#owning-the-model’s-context). All the types are exported from `@trigger.dev/sdk/ai`.
 
 `scope` is the tenant of a read: the `chatId` and the `clientData` your app passed. `ctx` on a save is the same plus the run it happened in. `clientData` is how the runtime hands you the tenant; use it to scope or authorize where your backend needs to.
 
@@ -194,10 +194,12 @@ const storage: TranscriptStorage<{ userId: string }> = {
   save: (ctx, changeset) => rows.save(ctx, changeset),
   loadContext: async ({ chatId, clientData }, { incomingMessages }) => {
     const branch = await rows.activeBranch(chatId, clientData.userId);
-    return [...branch, ...incomingMessages];
+    return [...branch, ...incomingMessages.filter((m) => m.role === "user")];
   },
 };
 ```
+
+Append only the user's messages. A tool approval or tool output from the browser arrives in `incomingMessages` too, and the runtime merges it onto the stored call in what you return, so passing it through adds nothing and puts client input into the conversation as is.
 
 `save` keeps receiving every change, and crash recovery keeps running. This is the replacement for the deprecated [`hydrateMessages`](/ai-chat/lifecycle-hooks#hydratemessages) hook; setting both `hydrateMessages` and `storage` on an agent is a startup error.
 
@@ -226,7 +228,7 @@ A few things to get right:
 ## Guarantees and limits
 
 - Crash recovery of a half-written answer is runtime-owned in every configuration. It comes from the durable session stream, which no application database can reconstruct. A storage holds settled turns; the runtime overlays the recovered tail and hands it to `save` like any other change.
-- Bringing your own database does not remove platform custody. Session streams still hold message content for their retention window.
+- Bringing your own database does not remove platform custody. Session streams still hold message content for their retention window. To keep content out of the run trace, see [Redact chat content from traces](/ai-chat/patterns/redacting-telemetry).
 - The default storage rewrites the whole conversation each turn. A row-per-message storage writes only what changed. That is the reason to plug in your own.
 
 ## Migrating from hydrateMessages

@@ -1,5 +1,6 @@
 import { type ActionFunctionArgs, json } from "@remix-run/server-runtime";
-import { tryCatch } from "@trigger.dev/core";
+import { tryCatch } from "@trigger.dev/core/v3";
+import { sanitizeBranchName } from "@trigger.dev/core/v3/utils/gitBranch";
 import { z } from "zod";
 import { prisma } from "~/db.server";
 import { authenticateRequestWithScopedApiKey } from "~/services/apiAuth.server";
@@ -7,6 +8,7 @@ import { ArchiveBranchService } from "~/services/archiveBranch.server";
 import { authorizePatEnvironmentAccess } from "~/services/environmentVariableApiAccess.server";
 import { logger } from "~/services/logger.server";
 import { toBranchableEnvironmentType } from "~/utils/branchableEnvironment";
+import { personalAccessTokenUnauthorizedResponse } from "~/services/personalAccessToken.server";
 
 const ParamsSchema = z.object({
   projectRef: z.string(),
@@ -36,7 +38,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
   });
 
   if (!authentication.ok) {
-    return json({ error: authentication.error }, { status: authentication.status });
+    return authentication.status === 401
+      ? personalAccessTokenUnauthorizedResponse(request, authentication.error)
+      : json({ error: authentication.error }, { status: authentication.status });
   }
   const authenticationResult = authentication.authentication;
 
@@ -63,18 +67,27 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return json({ error: parsed.error.message }, { status: 400 });
   }
 
-  const { env, branch } = parsed.data;
+  const { env } = parsed.data;
+  const branch = sanitizeBranchName(parsed.data.branch);
+  if (!branch) return json({ error: "Invalid branch name" }, { status: 400 });
 
-  // API keys can only archive Preview branches
+  const environmentType = toBranchableEnvironmentType(env);
+
+  // A key archives branches under its own root environment: Preview, or the dev
+  // environment it belongs to.
   if (
     authenticationResult.type === "apiKey" &&
     (!apiKeyEnvironment ||
-      apiKeyEnvironment.type !== "PREVIEW" ||
-      apiKeyEnvironment.parentEnvironmentId !== null ||
-      env !== "preview")
+      apiKeyEnvironment.type !== environmentType ||
+      apiKeyEnvironment.parentEnvironmentId !== null)
   ) {
     return json(
-      { error: "API keys must belong to the parent Preview environment." },
+      {
+        error:
+          env === "development"
+            ? "API keys must belong to the root Development environment."
+            : "API keys must belong to the parent Preview environment.",
+      },
       { status: 403 }
     );
   }
@@ -86,8 +99,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
   ) {
     return json({ error: "Project not found" }, { status: 404 });
   }
-
-  const environmentType = toBranchableEnvironmentType(env);
 
   const organizationFilter =
     authenticationResult.type === "organizationAccessToken"
@@ -112,9 +123,13 @@ export async function action({ request, params }: ActionFunctionArgs) {
     },
     where: {
       organization: organizationFilter,
-      // Dev branches are per-org-member: only the owner may archive their own.
+      // Dev branches are per-org-member: only the owner, or a key from the owner's
+      // dev environment, may archive them.
       ...(authenticationResult.type === "personalAccessToken" && environmentType === "DEVELOPMENT"
         ? { orgMember: { userId: authenticationResult.result.userId } }
+        : {}),
+      ...(authenticationResult.type === "apiKey" && environmentType === "DEVELOPMENT"
+        ? { parentEnvironmentId: apiKeyEnvironment!.id }
         : {}),
       project: {
         externalRef: projectRef,
@@ -180,7 +195,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
   });
 
   if (result.success) {
-    return json(result);
+    // Only the id: the branch row holds its own secret key.
+    return json({ success: true, branch: { id: result.branch.id } });
   } else {
     return json(result, { status: 400 });
   }

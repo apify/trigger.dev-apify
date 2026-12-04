@@ -1,4 +1,6 @@
 import type { InitializeBatchOptions } from "@internal/run-engine";
+import { MEMORYDB_SHARD_KEY, organizationContext } from "@internal/run-store";
+import { resolveShard } from "@trigger.dev/core/v3/isomorphic";
 import { type CreateBatchRequestBody, type CreateBatchResponse } from "@trigger.dev/core/v3";
 import { type BatchTaskRun, Prisma } from "@trigger.dev/database";
 import { Evt } from "evt";
@@ -8,7 +10,11 @@ import { batchStreamGrants } from "../concerns/batchStreamGrantsInstance.server"
 import type { AuthenticatedEnvironment } from "~/services/apiAuth.server";
 import { logger } from "~/services/logger.server";
 import { controlPlaneResolver } from "~/v3/runOpsMigration/controlPlaneResolver.server";
-import { mintBatchFriendlyId } from "~/v3/runOpsMigration/mintBatchFriendlyId.server";
+import {
+  batchIdForMintKind,
+  mintBatchFriendlyId,
+} from "~/v3/runOpsMigration/mintBatchFriendlyId.server";
+import { rootResidency } from "~/v3/runOpsMigration/resolveRootResidency.server";
 import { ServiceValidationError, WithRunEngine } from "../../v3/services/baseService.server";
 import { BatchRateLimitExceededError, getBatchLimits } from "../concerns/batchLimits.server";
 import { DefaultQueueManager } from "../concerns/queues.server";
@@ -62,14 +68,23 @@ export class CreateBatchService extends WithRunEngine {
         "createBatch()",
         environment,
         async (span) => {
-          const { id, friendlyId } = await mintBatchFriendlyId({
-            environment: {
-              organizationId: environment.organizationId,
-              id: environment.id,
-              orgFeatureFlags: environment.organization.featureFlags,
-            },
-            parentRunFriendlyId: body.parentRunId,
-          });
+          const { id, friendlyId } =
+            !body.parentRunId &&
+            (await rootResidency.allowsRootBatch(environment.organization.featureFlags, {
+              endpoint: "streaming",
+            }))
+              ? batchIdForMintKind({ kind: "runOpsId", shardChar: MEMORYDB_SHARD_KEY })
+              : await mintBatchFriendlyId({
+                  environment: {
+                    organizationId: environment.organizationId,
+                    id: environment.id,
+                    orgFeatureFlags: environment.organization.featureFlags,
+                  },
+                  parentRunFriendlyId: body.parentRunId,
+                });
+          if (resolveShard(friendlyId) === MEMORYDB_SHARD_KEY) {
+            organizationContext.markBornHere();
+          }
 
           span.setAttribute("batchId", friendlyId);
           span.setAttribute("runCount", body.runCount);
@@ -112,39 +127,89 @@ export class CreateBatchService extends WithRunEngine {
           // validate env existence app-side (passthrough when split is off).
           await controlPlaneResolver.assertEnvExists(environment.id);
 
-          // Created PENDING; sealed (status -> PROCESSING) once items are streamed.
-          const batch = await this._engine.runStore.createBatchTaskRun({
-            id,
-            friendlyId,
-            runtimeEnvironmentId: environment.id,
-            status: "PENDING",
-            runCount: body.runCount,
-            expectedCount: body.runCount,
-            runIds: [],
-            batchVersion: "runengine:v2", // 2-phase streaming batch API
-            oneTimeUseToken: options.oneTimeUseToken,
-            idempotencyKey: body.idempotencyKey,
-            sealed: false,
-          });
+          // Reject owed parent cleanup before creating the batch consumes its keys or token.
+          if (
+            parentRunInternalId &&
+            (await this._engine.waitpointSystem.isWaitpointStoreEnabled(environment.organizationId))
+          ) {
+            const admitBatch = async () => {
+              // Created PENDING; sealed (status -> PROCESSING) once items are streamed.
+              const batch = await this._engine.runStore.createBatchTaskRun({
+                id,
+                friendlyId,
+                runtimeEnvironmentId: environment.id,
+                status: "PENDING",
+                runCount: body.runCount,
+                expectedCount: body.runCount,
+                runIds: [],
+                batchVersion: "runengine:v2", // 2-phase streaming batch API
+                oneTimeUseToken: options.oneTimeUseToken,
+                idempotencyKey: body.idempotencyKey,
+                sealed: false,
+              });
 
-          this.onBatchTaskRunCreated.post(batch);
+              this.onBatchTaskRunCreated.post(batch);
 
-          await batchStreamGrants.mint(environment.id, friendlyId);
+              await batchStreamGrants.mint(environment.id, friendlyId);
 
-          // Block parent run if this is a batchTriggerAndWait
-          if (parentRunInternalId) {
-            await this._engine.scheduleExpireBatch({
-              batchId: batch.id,
-              availableAt: new Date(Date.now() + env.BATCH_SEAL_TIMEOUT_MS),
+              // Block parent run if this is a batchTriggerAndWait
+              if (parentRunInternalId) {
+                await this._engine.scheduleExpireBatch({
+                  batchId: batch.id,
+                  organizationId: environment.organizationId,
+                  availableAt: new Date(Date.now() + env.BATCH_SEAL_TIMEOUT_MS),
+                });
+
+                await this._engine.blockRunWithCreatedBatch({
+                  runId: parentRunInternalId,
+                  batchId: batch.id,
+                  environmentId: environment.id,
+                  projectId: environment.projectId,
+                  organizationId: environment.organizationId,
+                });
+              }
+            };
+            await this._engine.waitpointSystem.withLegacyRegistrationLock(
+              parentRunInternalId,
+              environment.organizationId,
+              admitBatch
+            );
+          } else {
+            // Created PENDING; sealed (status -> PROCESSING) once items are streamed.
+            const batch = await this._engine.runStore.createBatchTaskRun({
+              id,
+              friendlyId,
+              runtimeEnvironmentId: environment.id,
+              status: "PENDING",
+              runCount: body.runCount,
+              expectedCount: body.runCount,
+              runIds: [],
+              batchVersion: "runengine:v2", // 2-phase streaming batch API
+              oneTimeUseToken: options.oneTimeUseToken,
+              idempotencyKey: body.idempotencyKey,
+              sealed: false,
             });
 
-            await this._engine.blockRunWithCreatedBatch({
-              runId: parentRunInternalId,
-              batchId: batch.id,
-              environmentId: environment.id,
-              projectId: environment.projectId,
-              organizationId: environment.organizationId,
-            });
+            this.onBatchTaskRunCreated.post(batch);
+
+            await batchStreamGrants.mint(environment.id, friendlyId);
+
+            // Block parent run if this is a batchTriggerAndWait
+            if (parentRunInternalId) {
+              await this._engine.scheduleExpireBatch({
+                batchId: batch.id,
+                organizationId: environment.organizationId,
+                availableAt: new Date(Date.now() + env.BATCH_SEAL_TIMEOUT_MS),
+              });
+
+              await this._engine.blockRunWithCreatedBatch({
+                runId: parentRunInternalId,
+                batchId: batch.id,
+                environmentId: environment.id,
+                projectId: environment.projectId,
+                organizationId: environment.organizationId,
+              });
+            }
           }
 
           // Initialize batch metadata in Redis (without items)

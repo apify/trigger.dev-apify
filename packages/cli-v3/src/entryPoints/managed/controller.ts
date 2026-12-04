@@ -95,6 +95,7 @@ export class ManagedRunController {
         deploymentVersion: env.TRIGGER_DEPLOYMENT_VERSION,
         machineCpu: env.TRIGGER_MACHINE_CPU,
         machineMemory: env.TRIGGER_MACHINE_MEMORY,
+        machineName: env.TRIGGER_NAMED_MACHINE,
       });
     }
 
@@ -180,6 +181,12 @@ export class ManagedRunController {
     return this.currentExecution?.runFriendlyId;
   }
 
+  private coldStartSupervisorWait() {
+    const startedAt = this.env.TRIGGER_SUPERVISOR_WAIT_STARTED_AT_MS;
+    const durationMs = this.env.TRIGGER_SUPERVISOR_WAIT_MS;
+    return startedAt && durationMs !== undefined ? { startedAt, durationMs } : undefined;
+  }
+
   private get snapshotFriendlyId() {
     return this.currentExecution?.currentSnapshotFriendlyId;
   }
@@ -191,6 +198,7 @@ export class ManagedRunController {
     snapshotFriendlyId,
     dequeuedAt,
     podScheduledAt,
+    supervisorWait,
     isWarmStart,
     previousRunId,
   }: {
@@ -198,6 +206,7 @@ export class ManagedRunController {
     snapshotFriendlyId: string;
     dequeuedAt?: Date;
     podScheduledAt?: Date;
+    supervisorWait?: { startedAt: Date; durationMs: number };
     isWarmStart?: boolean;
     previousRunId?: string;
   }) {
@@ -257,6 +266,7 @@ export class ManagedRunController {
         snapshotFriendlyId,
         dequeuedAt,
         podScheduledAt,
+        supervisorWait,
         isWarmStart,
       });
     };
@@ -281,6 +291,7 @@ export class ManagedRunController {
 
     this.lockedRunExecution = null;
     this.unsubscribeFromRunNotifications(runFriendlyId, snapshotFriendlyId);
+    if (this.currentExecution?.requiresRunnerExit) this.exitProcess(this.failureExitCode);
     this.waitForNextRun();
   }
 
@@ -469,6 +480,12 @@ export class ManagedRunController {
         runId: this.runFriendlyId,
         message: "Socket connected to supervisor",
       });
+
+      // After a reconnect the supervisor has a new socket that isn't bound to the run, so it
+      // would drop the run's notifications. Subscribing again is harmless on a first connect.
+      if (this.runFriendlyId && this.snapshotFriendlyId) {
+        this.subscribeToRunNotifications(this.runFriendlyId, this.snapshotFriendlyId);
+      }
     });
 
     socket.on("connect_error", (error) => {
@@ -554,6 +571,9 @@ export class ManagedRunController {
           // Create a new socket with the updated URL and headers
           this.socket = this.createSupervisorSocket();
 
+          // The execution listens for run notifications on its socket, so hand it the new one
+          this.currentExecution?.updateSupervisorSocket(this.socket);
+
           // Re-subscribe to notifications if we have an active execution
           if (this.runFriendlyId && this.snapshotFriendlyId) {
             this.subscribeToRunNotifications(this.runFriendlyId, this.snapshotFriendlyId);
@@ -586,6 +606,7 @@ export class ManagedRunController {
         snapshotFriendlyId: this.env.TRIGGER_SNAPSHOT_ID,
         dequeuedAt: this.env.TRIGGER_DEQUEUED_AT_MS,
         podScheduledAt: this.env.TRIGGER_POD_SCHEDULED_AT_MS,
+        supervisorWait: this.coldStartSupervisorWait(),
       }).finally(() => {});
       return;
     }

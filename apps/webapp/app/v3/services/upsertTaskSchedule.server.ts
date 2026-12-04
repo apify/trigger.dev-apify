@@ -1,4 +1,4 @@
-import { type Prisma, type TaskSchedule } from "@trigger.dev/database";
+import { Prisma, type TaskSchedule } from "@trigger.dev/database";
 import cronstrue from "cronstrue";
 import { nanoid } from "nanoid";
 import { generateFriendlyId } from "../friendlyIdentifiers";
@@ -12,17 +12,38 @@ import {
   normalizeScheduleWindow,
 } from "../scheduleWindow.server";
 import { resolveNewScheduleDefaultWindowSeconds } from "../scheduleDefaultWindow.server";
-import { scheduleWhereClause } from "~/models/schedules.server";
+import { lockScheduleForRunTokenMutation, scheduleWhereClause } from "~/models/schedules.server";
+import { $transaction } from "~/db.server";
 import { env } from "~/env.server";
 import {
   assertCronMeetsFreeMinimum,
-  minimumWindowForNewSchedule,
-  resolveFreeSchedulePolicyContext,
+  resolvePlanState,
   resolveMinimumWindowOnUpdate,
-  type FreeSchedulePolicyContext,
 } from "../freeSchedulePolicy.server";
 
 export type UpsertTaskScheduleServiceOptions = UpsertSchedule;
+
+/** The message a create-only call fails with when the deduplication key is already taken. */
+const DEDUPLICATION_KEY_TAKEN = "A schedule with this deduplication key already exists";
+/** A unique violation on the project's deduplication key, not on any other unique column. */
+function isDeduplicationKeyConflict(error: unknown) {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") {
+    return false;
+  }
+  return targetsDeduplicationKey(error.meta?.target);
+}
+
+/**
+ * Whether a unique violation's target names the deduplication key. The pg driver adapter can
+ * report quoted column names or a constraint name, so each entry is matched by substring.
+ */
+function targetsDeduplicationKey(target: unknown) {
+  return (Array.isArray(target) ? target : [target]).some((field) =>
+    String(field ?? "").includes("deduplicationKey")
+  );
+}
+
+const SCHEDULE_CHANGED = "The schedule was changed by another request. Fetch it again and retry.";
 
 type InstanceWithEnvironment = Prisma.TaskScheduleInstanceGetPayload<{
   include: {
@@ -39,7 +60,23 @@ type InstanceWithEnvironment = Prisma.TaskScheduleInstanceGetPayload<{
 }>;
 
 export class UpsertTaskScheduleService extends BaseService {
-  public async call(projectId: string, schedule: UpsertTaskScheduleServiceOptions) {
+  public async call(
+    projectId: string,
+    schedule: UpsertTaskScheduleServiceOptions,
+    /**
+     * `createOnly`: never update; a taken deduplication key fails with a 409 instead.
+     * `revision`: update only while the locked schedule's `updatedAt` is still this; else a 409.
+     */
+    options?: { runTokenEnvironmentId: string; createOnly?: boolean; revision?: Date }
+  ) {
+    if (
+      options &&
+      (schedule.environments.length !== 1 ||
+        schedule.environments[0] !== options.runTokenEnvironmentId)
+    ) {
+      throw new ServiceValidationError("Run tokens can only manage schedules in their environment");
+    }
+
     //this throws errors if the schedule is invalid
     const checkSchedule = new CheckScheduleService(this._prisma);
     await checkSchedule.call(projectId, schedule, schedule.environments);
@@ -48,7 +85,6 @@ export class UpsertTaskScheduleService extends BaseService {
       where: { id: projectId },
       select: {
         organizationId: true,
-        organization: { select: { featureFlags: true } },
       },
     });
 
@@ -56,17 +92,58 @@ export class UpsertTaskScheduleService extends BaseService {
       throw new ServiceValidationError("Project not found");
     }
 
-    const policy = await resolveFreeSchedulePolicyContext(this._prisma, {
-      id: project.organizationId,
-      featureFlags: project.organization.featureFlags,
-    });
+    const context = { organizationId: project.organizationId };
+    if (!options) return this.#call(projectId, schedule, context);
 
+    const defaultWindowDurationSeconds = await resolveNewScheduleDefaultWindowSeconds(
+      this._prisma,
+      project.organizationId
+    );
+    const instanceIds: string[] = [];
+    const result = await $transaction(
+      this._prisma,
+      async (tx) =>
+        new UpsertTaskScheduleService(tx).#call(
+          projectId,
+          schedule,
+          { ...context, defaultWindowDurationSeconds },
+          options.runTokenEnvironmentId,
+          async (instanceId) => {
+            instanceIds.push(instanceId);
+          },
+          options.createOnly,
+          options.revision
+        ),
+      { isolationLevel: "ReadCommitted" }
+    );
+    if (!result) throw new ServiceValidationError("Failed to create or update schedule");
+
+    // The engine reads through its own connection, so register only after commit.
+    for (const instanceId of instanceIds) {
+      await scheduleEngine.registerNextTaskScheduleInstance({ instanceId });
+    }
+    return result;
+  }
+
+  async #call(
+    projectId: string,
+    schedule: UpsertTaskScheduleServiceOptions,
+    context: {
+      organizationId: string;
+      defaultWindowDurationSeconds?: number | null;
+    },
+    runTokenEnvironmentId?: string,
+    registerInstance: (instanceId: string) => Promise<unknown> = (instanceId) =>
+      scheduleEngine.registerNextTaskScheduleInstance({ instanceId }),
+    createOnly = false,
+    revision?: Date
+  ) {
     const deduplicationKey =
       typeof schedule.deduplicationKey === "string" && schedule.deduplicationKey !== ""
         ? schedule.deduplicationKey
         : nanoid(24);
 
-    const existingSchedule = schedule.friendlyId
+    let existingSchedule = schedule.friendlyId
       ? await this._prisma.taskSchedule.findFirst({
           where: scheduleWhereClause(projectId, schedule.friendlyId),
         })
@@ -77,24 +154,71 @@ export class UpsertTaskScheduleService extends BaseService {
           },
         });
 
+    if (existingSchedule && createOnly) {
+      throw new ServiceValidationError(DEDUPLICATION_KEY_TAKEN, 409);
+    }
+
+    if (revision !== undefined) {
+      // A revision is checked under the run-token row lock; without it the check could not hold.
+      if (!runTokenEnvironmentId) {
+        throw new Error("A schedule revision can only be checked with a run-token environment");
+      }
+      // The approved schedule is gone: never fall through to creating a new one.
+      if (!existingSchedule) throw new ServiceValidationError(SCHEDULE_CHANGED, 409);
+    }
+
+    if (existingSchedule && runTokenEnvironmentId) {
+      existingSchedule = await lockScheduleForRunTokenMutation(
+        this._prisma,
+        projectId,
+        existingSchedule.friendlyId,
+        runTokenEnvironmentId
+      );
+      if (!existingSchedule) {
+        throw new ServiceValidationError("Schedule not found or shared with another environment");
+      }
+    }
+
+    if (
+      revision !== undefined &&
+      existingSchedule &&
+      existingSchedule.updatedAt.getTime() !== revision.getTime()
+    ) {
+      throw new ServiceValidationError(SCHEDULE_CHANGED, 409);
+    }
+
     let result;
     if (existingSchedule) {
       if (existingSchedule.type === "DECLARATIVE") {
         throw new ServiceValidationError("Cannot update a declarative schedule");
       }
-      result = await this.#updateExistingSchedule(existingSchedule, schedule, policy);
-    } else {
-      const defaultWindowDurationSeconds = await resolveNewScheduleDefaultWindowSeconds(
-        this._prisma,
-        project.organizationId
+      result = await this.#updateExistingSchedule(
+        existingSchedule,
+        schedule,
+        context.organizationId,
+        registerInstance
       );
-      result = await this.#createNewSchedule(
+    } else {
+      const defaultWindowDurationSeconds =
+        context.defaultWindowDurationSeconds !== undefined
+          ? context.defaultWindowDurationSeconds
+          : await resolveNewScheduleDefaultWindowSeconds(this._prisma, context.organizationId);
+      const create = this.#createNewSchedule(
         schedule,
         projectId,
         deduplicationKey,
-        policy,
-        defaultWindowDurationSeconds
+        defaultWindowDurationSeconds,
+        registerInstance
       );
+      // A concurrent create with the same key commits first: the unique key makes this insert fail.
+      result = createOnly
+        ? await create.catch((error: unknown) => {
+            if (isDeduplicationKeyConflict(error)) {
+              throw new ServiceValidationError(DEDUPLICATION_KEY_TAKEN, 409);
+            }
+            throw error;
+          })
+        : await create;
     }
 
     if (!result) {
@@ -106,6 +230,7 @@ export class UpsertTaskScheduleService extends BaseService {
     const instances = await this._prisma.taskScheduleInstance.findMany({
       where: {
         taskScheduleId: scheduleRecord.id,
+        environmentId: runTokenEnvironmentId,
       },
       include: {
         environment: {
@@ -127,20 +252,9 @@ export class UpsertTaskScheduleService extends BaseService {
     options: UpsertTaskScheduleServiceOptions,
     projectId: string,
     deduplicationKey: string,
-    policy: FreeSchedulePolicyContext,
-    defaultWindowDurationSeconds: number | null
+    defaultWindowDurationSeconds: number | null,
+    registerInstance: (instanceId: string) => Promise<unknown>
   ) {
-    const minimumWindowDurationSeconds = minimumWindowForNewSchedule(policy, "IMPERATIVE");
-
-    if (minimumWindowDurationSeconds !== null) {
-      assertCronMeetsFreeMinimum({
-        cron: options.cron,
-        timezone: options.timezone,
-        minimumWindowDurationSeconds,
-        scheduleType: "IMPERATIVE",
-      });
-    }
-
     const scheduleRecord = await this._prisma.taskSchedule.create({
       data: {
         projectId,
@@ -153,7 +267,6 @@ export class UpsertTaskScheduleService extends BaseService {
         generatorDescription: cronstrue.toString(options.cron),
         timezone: options.timezone ?? "UTC",
         externalId: options.externalId ? options.externalId : undefined,
-        minimumWindowDurationSeconds,
         ...normalizeScheduleWindow(options.window),
         defaultWindowDurationSeconds,
       },
@@ -180,7 +293,7 @@ export class UpsertTaskScheduleService extends BaseService {
         },
       });
 
-      await scheduleEngine.registerNextTaskScheduleInstance({ instanceId: instance.id });
+      await registerInstance(instance.id);
     }
 
     return { scheduleRecord };
@@ -189,10 +302,13 @@ export class UpsertTaskScheduleService extends BaseService {
   async #updateExistingSchedule(
     existingSchedule: TaskSchedule,
     options: UpsertTaskScheduleServiceOptions,
-    policy: FreeSchedulePolicyContext
+    organizationId: string,
+    registerInstance: (instanceId: string) => Promise<unknown>
   ) {
     const minimumResolution = resolveMinimumWindowOnUpdate(
-      policy,
+      existingSchedule.minimumWindowDurationSeconds === null
+        ? "unknown"
+        : await resolvePlanState(organizationId),
       existingSchedule.minimumWindowDurationSeconds
     );
 
@@ -297,13 +413,13 @@ export class UpsertTaskScheduleService extends BaseService {
 
     for (const instance of newInstances) {
       // Register the new task schedule instances
-      await scheduleEngine.registerNextTaskScheduleInstance({ instanceId: instance.id });
+      await registerInstance(instance.id);
     }
 
     if (scheduleHasChanged) {
       for (const instance of updatingInstances) {
         // Update the existing task schedule instances
-        await scheduleEngine.registerNextTaskScheduleInstance({ instanceId: instance.id });
+        await registerInstance(instance.id);
       }
     }
 
@@ -326,7 +442,7 @@ export class UpsertTaskScheduleService extends BaseService {
       deduplicationKey: taskSchedule.deduplicationKey,
       environmentId: instance.environmentId,
       schedulePhase: instance.schedulePhase,
-      phaseSecret: env.ENCRYPTION_KEY,
+      phaseSecret: env.SCHEDULE_PHASE_SEED,
       windowDurationSeconds: taskSchedule.windowDurationSeconds,
       windowPercentage: taskSchedule.windowPercentage,
       defaultWindowDurationSeconds: taskSchedule.defaultWindowDurationSeconds,

@@ -1,14 +1,13 @@
-import {
-  countChatsWithUnreadWork,
-  readDashboardAgentWakeActivity,
-  type DashboardAgentWakeActivity,
-} from "@internal/dashboard-agent-db";
-import { Outlet, useLoaderData } from "@remix-run/react";
+import { countChatsWithUnreadWork } from "@internal/dashboard-agent-db";
+import { Outlet, type ShouldRevalidateFunction, useLoaderData } from "@remix-run/react";
 import { redirect, type LoaderFunctionArgs } from "@remix-run/server-runtime";
 import { RouteErrorDisplay } from "~/components/ErrorDisplay";
 import { DashboardAgent } from "~/components/dashboard-agent/DashboardAgent";
+import { DocsPanel } from "~/components/DocsPanel";
 import { prisma } from "~/db.server";
 import { dashboardAgentDb } from "~/services/dashboardAgentDb.server";
+import { docsOrigin } from "~/services/docsReader.server";
+import { getSecurityNoticeBanner } from "~/services/securityNotices.server";
 import { updateCurrentProjectEnvironmentId } from "~/services/dashboardPreferences.server";
 import { logger } from "~/services/logger.server";
 import {
@@ -16,12 +15,17 @@ import {
   hasAdminDisplayAccess,
   requireUser,
 } from "~/services/session.server";
+import { organizationContext } from "~/services/organizationContext.server";
 import { tenantContext } from "~/services/tenantContext.server";
 import { selectAccessibleEnvironment } from "~/utils/environmentAccess";
+import { onlyDetailTabChanged } from "~/utils/detailTabRevalidation";
 import { EnvironmentParamSchema, v3ProjectPath } from "~/utils/pathBuilder";
 import { getPromotedDashboardAgentPrompt } from "~/components/dashboard-agent/suggested-prompts/promotedPrompt.server";
 import { canAccessDashboardAgent } from "~/v3/canAccessDashboardAgent.server";
-import { canUseDashboardAgentWatches } from "~/v3/canUseDashboardAgentWatches.server";
+
+// A detail page tab switch: this loader doesn't read `?tab=`.
+export const shouldRevalidate: ShouldRevalidateFunction = (args) =>
+  onlyDetailTabChanged(args) ? false : args.defaultShouldRevalidate;
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const user = await requireUser(request);
@@ -83,8 +87,19 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     envId: environmentId,
     envType: environmentType,
   });
+  organizationContext.enrich({
+    organizationId: project.organization.id,
+    environmentId,
+    featureFlags: project.organization.featureFlags,
+  });
 
   await updateCurrentProjectEnvironmentId({ user: user, projectId: project.id, environmentId });
+
+  const securityNoticeBannerPromise = getSecurityNoticeBanner({
+    organizationId: project.organization.id,
+    projectId: project.id,
+    userId: user.id,
+  });
 
   // Resolve dashboard-agent access here (single source of truth: global env,
   // admins/impersonators, then the global/per-org feature flag, default off) so
@@ -102,82 +117,58 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     orgFeatureFlags: (project.organization.featureFlags as Record<string, unknown>) ?? {},
   });
 
-  // Watches are a separate switch inside the agent, default off, so the panel renders
-  // without any watch affordance until an org gets it.
   const dashboardAgentActingUserId = user.isImpersonating
     ? await getImpersonatorUserId(request)
     : undefined;
-  const dashboardAgentWatchEnabled =
-    hasDashboardAgentAccess && !dashboardAgentActingUserId
-      ? await canUseDashboardAgentWatches({
-          userId: user.id,
-          organizationSlug,
-          orgFeatureFlags: (project.organization.featureFlags as Record<string, unknown>) ?? {},
-        })
-      : false;
-
   const promotedDashboardAgentPrompt = hasDashboardAgentAccess
     ? await getPromotedDashboardAgentPrompt({
         orgFeatureFlags: (project.organization.featureFlags as Record<string, unknown>) ?? {},
       })
     : null;
 
-  // One narrow read per page load, so the wake signal reaches a browser that has never opened
-  // the panel — including one whose watch hasn't fired yet. The poll never asks for this.
-  const noWakeActivity: DashboardAgentWakeActivity = { unreadWakes: 0, hasActiveWatches: false };
-  let dashboardAgentActivity = noWakeActivity;
+  // One narrow read per page load, so the unread dot reaches a browser that has never opened
+  // the panel.
   let dashboardAgentUnreadWork = 0;
   if (hasDashboardAgentAccess) {
     try {
-      [dashboardAgentActivity, dashboardAgentUnreadWork] = await Promise.all([
-        // Not read at all with watches off, so a rolled-back flag leaves no wake dot behind.
-        dashboardAgentWatchEnabled
-          ? readDashboardAgentWakeActivity(dashboardAgentDb, {
-              organizationId: project.organization.id,
-              userId: user.id,
-            })
-          : noWakeActivity,
-        countChatsWithUnreadWork(dashboardAgentDb, {
-          organizationId: project.organization.id,
-          userId: user.id,
-          actingUserId: dashboardAgentActingUserId,
-        }),
-      ]);
+      dashboardAgentUnreadWork = await countChatsWithUnreadWork(dashboardAgentDb, {
+        organizationId: project.organization.id,
+        userId: user.id,
+        actingUserId: dashboardAgentActingUserId,
+      });
     } catch (error) {
       // The dashboard must load even when the agent's store doesn't answer.
-      logger.error("Failed to read dashboard agent wake activity", { error, organizationSlug });
+      logger.error("Failed to read dashboard agent unread work", { error, organizationSlug });
     }
   }
 
   return {
     ...project,
+    securityNoticeBanner: await securityNoticeBannerPromise,
     hasDashboardAgentAccess,
-    dashboardAgentWatchEnabled,
     promotedDashboardAgentPrompt,
-    dashboardAgentActivity,
     dashboardAgentUnreadWork,
+    docsOrigin: docsOrigin(),
   };
 };
 
 export default function Page() {
   const {
     hasDashboardAgentAccess,
-    dashboardAgentWatchEnabled,
     promotedDashboardAgentPrompt,
-    dashboardAgentActivity,
     dashboardAgentUnreadWork,
+    docsOrigin,
   } = useLoaderData<typeof loader>();
   return (
-    <DashboardAgent
-      hasAccess={hasDashboardAgentAccess}
-      watchEnabled={dashboardAgentWatchEnabled}
-      promotedPrompt={promotedDashboardAgentPrompt ?? undefined}
-      initialUnreadWakes={dashboardAgentActivity.unreadWakes}
-      initialUnreadWork={dashboardAgentUnreadWork}
-      hasActiveWatches={dashboardAgentActivity.hasActiveWatches}
-    >
-      <Outlet />
-    </DashboardAgent>
+    <DocsPanel docsOrigin={docsOrigin}>
+      <DashboardAgent
+        hasAccess={hasDashboardAgentAccess}
+        promotedPrompt={promotedDashboardAgentPrompt ?? undefined}
+        initialUnreadWork={dashboardAgentUnreadWork}
+      >
+        <Outlet />
+      </DashboardAgent>
+    </DocsPanel>
   );
 }
 

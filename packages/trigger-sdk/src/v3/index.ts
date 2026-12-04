@@ -12,12 +12,30 @@ export * from "./tags.js";
 export * from "./metadata.js";
 export * from "./timeout.js";
 export * from "./webhooks.js";
+export type {
+  WebhookWaiter,
+  CreateWebhookWaiterOptions,
+  CancelWebhookWaiterResult,
+  WebhookWaiterPromise,
+} from "./webhookWaiters.js";
+export {
+  WebhookWaiterCancelledError,
+  WebhookWaiterLimitError,
+  WebhookEndpointNotFoundError,
+  WebhookFilterError,
+  WebhookIndexingError,
+  type WebhookWaiterLimitReason,
+  type WebhookWaiterOutput,
+  type WebhookEndpoint,
+  type WebhookEndpointContext,
+} from "@trigger.dev/core/v3";
 export * from "./locals.js";
 export * from "./otel.js";
 export * from "./schemas.js";
 export * from "./heartbeats.js";
 export * from "./streams.js";
 export * from "./sessions.js";
+export * from "./signals.js";
 export * from "./query.js";
 export type { Context };
 
@@ -29,6 +47,8 @@ export type { ApiClientConfiguration, TaskRunContext };
 
 export {
   ApiError,
+  OIDCTokenError,
+  type GetOIDCTokenOptions,
   AuthenticationError,
   BadRequestError,
   ConflictError,
@@ -56,6 +76,7 @@ export {
   type RetrieveRunResult,
   type AnyRetrieveRunResult,
   type BulkAction,
+  type ReplayRunOptions,
 } from "./runs.js";
 export * as schedules from "./schedules/index.js";
 export {

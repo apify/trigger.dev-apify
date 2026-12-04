@@ -189,6 +189,63 @@ describe("Worker", () => {
     }
   );
 
+  // Catches: the worker no longer passing each retry its attempt, or no longer logging an error
+  // marked `logLevel: "warn"` at warn. Jobs rely on both to keep expected retries out of error
+  // reporting while still reporting retries that go on too long.
+  redisTest(
+    "passes each retry its attempt and logs errors marked logLevel warn at warn",
+    { timeout: 30_000 },
+    async ({ redisContainer }) => {
+      const logs: Record<string, unknown>[] = [];
+      Logger.onLog = (log) => logs.push(log);
+      const attempts: number[] = [];
+      const worker = new Worker({
+        name: "test-worker",
+        redisOptions: {
+          host: redisContainer.getHost(),
+          port: redisContainer.getPort(),
+          password: redisContainer.getPassword(),
+        },
+        catalog: {
+          testJob: {
+            schema: z.object({ value: z.number() }),
+            visibilityTimeoutMs: 1000,
+            retry: { maxAttempts: 3, minTimeoutInMs: 10, maxTimeoutInMs: 50, randomize: false },
+          },
+        },
+        jobs: {
+          testJob: async ({ attempt }) => {
+            attempts.push(attempt);
+            const error = new Error("not ready yet");
+            throw attempt < 1 ? Object.assign(error, { logLevel: "warn" as const }) : error;
+          },
+        },
+        concurrency: { workers: 1, tasksPerWorker: 1 },
+        pollIntervalMs: 50,
+        logger: new Logger("test", "warn"),
+      }).start();
+
+      try {
+        await worker.enqueue({ id: "marked-retry", job: "testJob", payload: { value: 1 } });
+        await expect
+          .poll(() => worker.queue.sizeOfDeadLetterQueue(), {
+            timeout: 10_000,
+            interval: 50,
+            message: "the failing item never reached the dead-letter queue",
+          })
+          .toBe(1);
+
+        expect(attempts).toEqual([0, 1, 2]);
+        expect(
+          logs.filter((l) => l.message === "Worker error processing item").map((l) => l.level)
+        ).toEqual(["warn", "error", "error"]);
+      } finally {
+        Logger.onLog = undefined;
+        await worker.stop();
+      }
+    }
+  );
+
   redisTest(
     "Redrive an item from DLQ and process it successfully",
     { timeout: 30_000 },
@@ -692,6 +749,62 @@ describe("Worker", () => {
       expect(finalSize2WithFuture).toBe(0);
 
       await worker.stop();
+    }
+  );
+
+  redisTest(
+    "A failed attempt does not overwrite or dead-letter a newer enqueue of the same id",
+    { timeout: 30_000 },
+    async ({ redisContainer }) => {
+      for (const maxAttempts of [1, 3]) {
+        const seen: Array<{ value: number; attempt: number }> = [];
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => (release = resolve));
+        let started!: () => void;
+        const firstStarted = new Promise<void>((resolve) => (started = resolve));
+
+        const worker = new Worker({
+          name: `test-supersede-${maxAttempts}`,
+          redisOptions: {
+            host: redisContainer.getHost(),
+            port: redisContainer.getPort(),
+            password: redisContainer.getPassword(),
+          },
+          catalog: {
+            testJob: {
+              schema: z.object({ value: z.number() }),
+              visibilityTimeoutMs: 5000,
+              retry: { maxAttempts, minTimeoutInMs: 10_000, maxTimeoutInMs: 10_000 },
+            },
+          },
+          jobs: {
+            testJob: async ({ payload, attempt }) => {
+              seen.push({ value: payload.value, attempt });
+              if (payload.value !== 1) return;
+              started();
+              await released;
+              throw new Error("first attempt failed");
+            },
+          },
+          concurrency: { workers: 1, tasksPerWorker: 2 },
+          pollIntervalMs: 20,
+          logger: new Logger("test", "error"),
+        }).start();
+
+        await worker.enqueue({ id: "same", job: "testJob", payload: { value: 1 } });
+        await firstStarted;
+        await worker.enqueue({ id: "same", job: "testJob", payload: { value: 2 } });
+        release();
+
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        expect(await worker.queue.sizeOfDeadLetterQueue()).toBe(0);
+        await worker.stop();
+
+        // The newer enqueue ran on its own first attempt, and the failed attempt neither
+        // requeued its stale payload over it nor moved it to the dead letter queue.
+        expect(seen).toContainEqual({ value: 2, attempt: 0 });
+        expect(seen.filter((s) => s.value === 1)).toHaveLength(1);
+      }
     }
   );
 });

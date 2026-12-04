@@ -14,8 +14,17 @@ test("snapshot metrics ignore raw organization IDs; the endpoint creates no eage
 
   const options = snapshotClusterOptions("rediss://snapshot.example:6379");
   expect(options.failFast).toBe(true);
-  expect(options.clusterOptions).toEqual({ lazyConnect: true, scaleReads: "master" });
-  expect(options.redisOptions.commandTimeout).toBe(500);
+  expect(options.clusterOptions).toMatchObject({ lazyConnect: true, scaleReads: "master" });
+  expect(options.redisOptions.tls).toEqual({ servername: "snapshot.example" });
+  expect(options.spreadStartupNodes).toBe(true);
+  const plainOptions = snapshotClusterOptions("redis://127.0.0.1:1");
+  expect(plainOptions.clusterOptions).toEqual({
+    lazyConnect: true,
+    scaleReads: "master",
+    slotsRefreshInterval: 5_000,
+  });
+  expect(plainOptions.redisOptions.tls).toBeUndefined();
+  expect(options.redisOptions.commandTimeout).toBe(1000);
   const connection = createSnapshotConnection("redis://127.0.0.1:1");
   connection.getStore(); // Registers local Lua commands only.
   expect(connection.getClient().status).toBe("wait");

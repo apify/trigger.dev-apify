@@ -2,7 +2,7 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "maple",
   "name": "Trigger.dev",
-  "description": "Trigger.dev is an open source background jobs framework that lets you write reliable workflows in plain async code. Run long-running AI tasks, handle complex background jobs, and build AI agents with built-in queuing, automatic retries, and real-time monitoring. No timeouts, elastic scaling, and zero infrastructure management required.",
+  "description": "Build and run durable AI agents and workflows in TypeScript. Long-running tasks with retries, queues, webhooks, observability, and elastic scaling. Open source and self-hostable.",
   "colors": {
     "primary": "#A8FF53",
     "light": "#A8FF53",
@@ -21,14 +21,96 @@
         "groups": [
           {
             "group": "Getting started",
+            "pages": ["introduction", "quick-start", "manual-setup", "how-it-works", "limits"]
+          },
+          {
+            "group": "Agents",
             "pages": [
-              "introduction",
-              "quick-start",
-              "manual-setup",
-              "video-walkthrough",
-              "how-it-works",
-              "limits",
-              "migrating-from-v3"
+              "ai-chat/overview",
+              "ai-chat/quick-start",
+              "ai-chat/migrating-from-a-route-handler",
+              {
+                "group": "Building agents",
+                "pages": [
+                  "ai-chat/anatomy",
+                  "ai-chat/backend",
+                  "ai-chat/lifecycle-hooks",
+                  "ai-chat/tools",
+                  "ai-chat/frontend",
+                  "ai-chat/server-chat",
+                  "ai-chat/sessions",
+                  "ai-chat/side-channels",
+                  "ai-chat/chat-local",
+                  "ai-chat/types",
+                  "ai-chat/custom-agents",
+                  "ai-chat/how-it-works",
+                  "ai-chat/agent-compute-costs"
+                ]
+              },
+              {
+                "group": "Features",
+                "pages": [
+                  "ai/prompts",
+                  "ai/observability",
+                  "ai-chat/fast-starts",
+                  "ai-chat/compaction",
+                  "ai-chat/prompt-caching",
+                  "ai-chat/pending-messages",
+                  "ai-chat/background-injection",
+                  "ai-chat/actions",
+                  "ai-chat/transcript-storage",
+                  "ai-chat/migrating-from-hydrate-messages",
+                  "ai-chat/error-handling"
+                ]
+              },
+              {
+                "group": "Channels",
+                "pages": [
+                  "webhooks/channels",
+                  "webhooks/slack",
+                  "webhooks/linear",
+                  "webhooks/human-in-the-loop"
+                ]
+              },
+              {
+                "group": "Patterns",
+                "pages": [
+                  "ai-chat/patterns/sub-agents",
+                  "ai-chat/patterns/version-upgrades",
+                  "ai-chat/patterns/mid-turn-handover",
+                  "ai-chat/patterns/database-persistence",
+                  "ai-chat/patterns/persistence-and-replay",
+                  "ai-chat/patterns/branching-conversations",
+                  "ai-chat/patterns/code-sandbox",
+                  "ai-chat/patterns/human-in-the-loop",
+                  {
+                    "group": "Tool permissions",
+                    "pages": [
+                      "ai-chat/patterns/tool-permissions",
+                      "ai-chat/patterns/tool-permissions-chat",
+                      "ai-chat/patterns/tool-permissions-outside-chat"
+                    ]
+                  },
+                  "ai-chat/patterns/tool-result-auditing",
+                  "ai-chat/patterns/large-payloads",
+                  "ai-chat/patterns/skills",
+                  "ai-chat/patterns/oom-resilience",
+                  "ai-chat/patterns/recovery-boot",
+                  "ai-chat/patterns/trusted-edge-signals",
+                  "ai-chat/patterns/redacting-telemetry",
+                  "ai-chat/patterns/native-compaction"
+                ]
+              },
+              {
+                "group": "Reference",
+                "pages": [
+                  "ai-chat/reference",
+                  "ai-chat/client-protocol",
+                  "ai-chat/testing",
+                  "ai-chat/mcp",
+                  "ai-chat/upgrade-guide"
+                ]
+              }
             ]
           },
           {
@@ -40,7 +122,34 @@
               },
               "triggering",
               "runs",
-              "apikeys"
+              {
+                "group": "Runs",
+                "hidden": true,
+                "searchable": true,
+                "pages": ["runs/list-best-practices"]
+              },
+              {
+                "group": "API keys",
+                "pages": ["apikeys", "apikeys/custom-access"]
+              },
+              {
+                "group": "OIDC",
+                "pages": [
+                  "oidc",
+                  "oidc/aws",
+                  "oidc/azure",
+                  "oidc/gcp",
+                  "oidc/anthropic",
+                  "oidc/vault",
+                  "oidc/infisical",
+                  "oidc/doppler",
+                  "oidc/snowflake",
+                  "oidc/databricks",
+                  "oidc/hugging-face",
+                  "oidc/openrouter",
+                  "oidc/custom"
+                ]
+              }
             ]
           },
           {
@@ -75,6 +184,7 @@
               "tags",
               "runs/metadata",
               "tasks/streams",
+              "tasks/signals",
               "run-usage",
               "context",
               "runs/priority",
@@ -83,73 +193,83 @@
             ]
           },
           {
-            "group": "Agents",
+            "group": "Webhooks",
             "pages": [
-              "ai-chat/overview",
-              "ai-chat/quick-start",
-              "ai-chat/migrating-from-a-route-handler",
+              "webhooks/overview",
+              "webhooks/quick-start",
+              "webhooks/how-it-works",
+              "webhooks/own-handler",
               {
-                "group": "Building agents",
+                "group": "Providers",
+                "expanded": true,
                 "pages": [
-                  "ai-chat/anatomy",
-                  "ai-chat/backend",
-                  "ai-chat/lifecycle-hooks",
-                  "ai-chat/tools",
-                  "ai-chat/frontend",
-                  "ai-chat/server-chat",
-                  "ai-chat/sessions",
-                  "ai-chat/side-channels",
-                  "ai-chat/chat-local",
-                  "ai-chat/types",
-                  "ai-chat/custom-agents",
-                  "ai-chat/how-it-works"
+                  {
+                    "group": "Built-in providers",
+                    "pages": [
+                      "webhooks/providers",
+                      "webhooks/providers/attio",
+                      "webhooks/providers/autumn",
+                      "webhooks/providers/cal-com",
+                      "webhooks/providers/calendly",
+                      "webhooks/providers/clerk",
+                      "webhooks/providers/discord",
+                      "webhooks/providers/docusign",
+                      "webhooks/providers/elevenlabs",
+                      "webhooks/providers/firecrawl",
+                      "webhooks/providers/github",
+                      "webhooks/providers/gitlab",
+                      "webhooks/providers/granola",
+                      "webhooks/providers/hookdeck",
+                      "webhooks/providers/infisical",
+                      "webhooks/providers/jira",
+                      "webhooks/providers/langfuse",
+                      "webhooks/providers/linear",
+                      "webhooks/providers/loops",
+                      "webhooks/providers/metronome",
+                      "webhooks/providers/mux",
+                      "webhooks/providers/openai",
+                      "webhooks/providers/pagerduty",
+                      "webhooks/providers/plain",
+                      "webhooks/providers/planetscale",
+                      "webhooks/providers/recall-ai",
+                      "webhooks/providers/replicate",
+                      "webhooks/providers/resend",
+                      "webhooks/providers/retell",
+                      "webhooks/providers/sentry",
+                      "webhooks/providers/shopify",
+                      "webhooks/providers/slack",
+                      "webhooks/providers/square",
+                      "webhooks/providers/stripe",
+                      "webhooks/providers/supabase",
+                      "webhooks/providers/tailscale",
+                      "webhooks/providers/typeform",
+                      "webhooks/providers/vapi",
+                      "webhooks/providers/vercel",
+                      "webhooks/providers/whatsapp",
+                      "webhooks/providers/workos",
+                      "webhooks/providers/zendesk"
+                    ]
+                  },
+                  "webhooks/custom-providers",
+                  "webhooks/connect",
+                  "webhooks/signing-secrets",
+                  "webhooks/verification"
                 ]
               },
               {
-                "group": "Features",
+                "group": "Handle events",
+                "expanded": true,
                 "pages": [
-                  "ai/prompts",
-                  "ai/observability",
-                  "ai-chat/fast-starts",
-                  "ai-chat/compaction",
-                  "ai-chat/prompt-caching",
-                  "ai-chat/pending-messages",
-                  "ai-chat/background-injection",
-                  "ai-chat/actions",
-                  "ai-chat/transcript-storage",
-                  "ai-chat/migrating-from-hydrate-messages",
-                  "ai-chat/error-handling"
+                  "webhooks/webhook-tasks",
+                  "webhooks/filters",
+                  "webhooks/waiters",
+                  "webhooks/session-routing"
                 ]
               },
               {
-                "group": "Patterns",
-                "pages": [
-                  "ai-chat/patterns/sub-agents",
-                  "ai-chat/patterns/version-upgrades",
-                  "ai-chat/patterns/database-persistence",
-                  "ai-chat/patterns/persistence-and-replay",
-                  "ai-chat/patterns/branching-conversations",
-                  "ai-chat/patterns/code-sandbox",
-                  "ai-chat/patterns/human-in-the-loop",
-                  "ai-chat/patterns/tool-result-auditing",
-                  "ai-chat/patterns/large-payloads",
-                  "ai-chat/patterns/skills",
-                  "ai-chat/patterns/oom-resilience",
-                  "ai-chat/patterns/recovery-boot",
-                  "ai-chat/patterns/trusted-edge-signals",
-                  "ai-chat/patterns/native-compaction"
-                ]
-              },
-              {
-                "group": "Reference",
-                "pages": [
-                  "ai-chat/reference",
-                  "ai-chat/client-protocol",
-                  "ai-chat/testing",
-                  "ai-chat/mcp",
-                  "ai-chat/upgrade-guide",
-                  "ai-chat/changelog"
-                ]
+                "group": "Deliveries and limits",
+                "expanded": true,
+                "pages": ["webhooks/deliveries", "webhooks/pricing-and-limits"]
               }
             ]
           },
@@ -190,9 +310,11 @@
               "deployment/overview",
               "deploy-environment-variables",
               "github-actions",
+              "deployment/trusted-publishing",
               "deployment/preview-branches",
               "deployment/dev-branches",
               "deployment/atomic-deployment",
+              "deployment/skew-protection-threshold",
               {
                 "group": "Deployment integrations",
                 "pages": ["github-integration", "vercel-integration"]
@@ -231,7 +353,8 @@
                 "pages": [
                   "realtime/backend/overview",
                   "realtime/backend/subscribe",
-                  "realtime/backend/streams"
+                  "realtime/backend/streams",
+                  "realtime/backend/input-streams"
                 ]
               }
             ]
@@ -255,7 +378,9 @@
                   "cli-promote-commands",
                   "cli-runs-commands",
                   "cli-switch",
+                  "cli-tasks-commands",
                   "cli-update-commands",
+                  "cli-webhooks-commands",
                   "cli-whoami-commands"
                 ]
               }
@@ -263,7 +388,12 @@
           },
           {
             "group": "Observability",
-            "pages": ["observability/query", "observability/dashboards", "reports"]
+            "pages": [
+              "observability/logs",
+              "observability/query",
+              "observability/dashboards",
+              "reports"
+            ]
           },
           {
             "group": "Using the Dashboard",
@@ -295,6 +425,7 @@
               "self-hosting/overview",
               "self-hosting/docker",
               "self-hosting/kubernetes",
+              "self-hosting/buffered-tasks",
               "self-hosting/security",
               {
                 "group": "Environment variables",
@@ -370,6 +501,10 @@
             ]
           },
           {
+            "group": "Alerts API",
+            "pages": ["management/alerts/create"]
+          },
+          {
             "group": "Errors API",
             "pages": [
               "management/errors/list",
@@ -377,6 +512,22 @@
               "management/errors/resolve",
               "management/errors/ignore",
               "management/errors/unresolve"
+            ]
+          },
+          {
+            "group": "Webhooks API",
+            "pages": [
+              "management/webhooks/list-endpoints",
+              "management/webhooks/retrieve-endpoint",
+              "management/webhooks/enable-endpoint",
+              "management/webhooks/disable-endpoint",
+              "management/webhooks/generate-secret",
+              "management/webhooks/set-secret",
+              "management/webhooks/list-deliveries",
+              "management/webhooks/retrieve-delivery",
+              "management/webhooks/replay-delivery",
+              "management/webhooks/create-waiter",
+              "management/webhooks/cancel-waiter"
             ]
           },
           {
@@ -429,7 +580,10 @@
               "management/deployments/list",
               "management/deployments/retrieve",
               "management/deployments/get-latest",
-              "management/deployments/promote"
+              "management/deployments/promote",
+              "management/deployments/get-skew-protection-threshold",
+              "management/deployments/set-skew-protection-threshold",
+              "management/deployments/clear-skew-protection-threshold"
             ]
           },
           {
@@ -458,7 +612,15 @@
             "pages": [
               "management/query/execute",
               "management/query/schema",
-              "management/query/dashboards"
+              "management/query/dashboards",
+              "management/query/create-dashboard",
+              "management/query/retrieve-dashboard",
+              "management/query/update-dashboard",
+              "management/query/replace-dashboard",
+              "management/query/delete-dashboard",
+              "management/query/add-dashboard-widget",
+              "management/query/update-dashboard-widget",
+              "management/query/delete-dashboard-widget"
             ]
           }
         ]
@@ -473,35 +635,34 @@
             "pages": ["guides/introduction"]
           },
           {
+            "group": "AI agents",
+            "pages": [
+              "guides/ai-agents/overview",
+              "guides/ai-agents/chat-agent",
+              "guides/ai-agents/deploy-a-breaking-change",
+              "guides/ai-agents/generate-translate-copy",
+              "guides/ai-agents/route-question",
+              "guides/ai-agents/respond-and-check-content",
+              "guides/ai-agents/translate-and-refine",
+              "guides/ai-agents/verify-news-article",
+              "guides/ai-agents/claude-code-trigger"
+            ]
+          },
+          {
             "group": "Frameworks",
             "pages": [
-              "guides/frameworks/bun",
               "guides/frameworks/nextjs",
               "guides/frameworks/nodejs",
+              "guides/frameworks/bun",
+              "guides/frameworks/nextjs-webhooks",
+              "guides/community/sveltekit",
               "guides/frameworks/remix",
-              "guides/community/sveltekit"
+              "guides/frameworks/remix-webhooks"
             ]
           },
           {
             "group": "Guides",
             "pages": [
-              {
-                "group": "AI Agents",
-                "icon": {
-                  "name": "microchip-ai",
-                  "style": "regular"
-                },
-                "pages": [
-                  "guides/ai-agents/overview",
-                  "guides/ai-agents/chat-agent",
-                  "guides/ai-agents/generate-translate-copy",
-                  "guides/ai-agents/route-question",
-                  "guides/ai-agents/respond-and-check-content",
-                  "guides/ai-agents/translate-and-refine",
-                  "guides/ai-agents/verify-news-article"
-                ]
-              },
-              "guides/ai-agents/claude-code-trigger",
               "guides/frameworks/drizzle",
               "guides/frameworks/prisma",
               "guides/frameworks/nango",
@@ -518,26 +679,8 @@
                   "guides/frameworks/supabase-edge-functions-database-webhooks",
                   "guides/frameworks/supabase-authentication"
                 ]
-              },
-              {
-                "group": "Webhooks",
-                "icon": {
-                  "name": "webhook",
-                  "style": "solid"
-                },
-                "pages": [
-                  "guides/frameworks/webhooks-guides-overview",
-                  "guides/frameworks/nextjs-webhooks",
-                  "guides/frameworks/remix-webhooks",
-                  "guides/examples/stripe-webhook",
-                  "guides/examples/hookdeck-webhook"
-                ]
               }
             ]
-          },
-          {
-            "group": "Migration guides",
-            "pages": ["migration-mergent", "migration-n8n"]
           },
           {
             "group": "Use cases",
@@ -553,25 +696,29 @@
             "group": "Example projects",
             "pages": [
               "guides/example-projects/anchor-browser-web-scraper",
+              "guides/example-projects/api-change-notifier",
               "guides/example-projects/ask-trigger-chat-agent",
+              "guides/example-projects/attio-lead-agent",
               "guides/example-projects/batch-llm-evaluator",
               "guides/example-projects/claude-changelog-generator",
               "guides/example-projects/claude-github-wiki",
-              "guides/example-projects/claude-thinking-chatbot",
               "guides/example-projects/clickhouse-chat-agent",
               "guides/example-projects/cursor-background-agent",
               "guides/example-projects/elevenlabs-voice-agent",
+              "guides/example-projects/granola-meeting-agent",
+              "guides/example-projects/grok-ai-teammates",
               "guides/example-projects/human-in-the-loop-workflow",
               "guides/example-projects/mastra-agents-with-memory",
-              "guides/example-projects/meme-generator-human-in-the-loop",
               "guides/example-projects/openai-agents-sdk-typescript-playground",
               "guides/example-projects/product-image-generator",
               "guides/example-projects/realtime-csv-importer",
               "guides/example-projects/realtime-fal-ai",
+              "guides/example-projects/recall-meeting-agent",
+              "guides/example-projects/resend-email-agent",
+              "guides/example-projects/resend-inboxes-agent",
               "guides/example-projects/smart-spreadsheet",
               "guides/example-projects/turborepo-monorepo-prisma",
-              "guides/example-projects/vercel-ai-sdk-deep-research",
-              "guides/example-projects/vercel-ai-sdk-image-generator"
+              "guides/example-projects/vercel-ai-sdk-deep-research"
             ]
           },
           {
@@ -587,7 +734,7 @@
           {
             "group": "Example tasks",
             "pages": [
-              "guides/examples/dall-e3-generate-image",
+              "guides/examples/apify-actor-run",
               "guides/examples/deepgram-transcribe-audio",
               "guides/examples/fal-ai-image-to-cartoon",
               "guides/examples/fal-ai-realtime",
@@ -620,6 +767,18 @@
               "guides/community/fatima",
               "guides/community/rate-limiter",
               "guides/community/sveltekit"
+            ]
+          },
+          {
+            "group": "Migration guides",
+            "pages": [
+              "migration-n8n",
+              {
+                "group": "Legacy",
+                "hidden": true,
+                "searchable": true,
+                "pages": ["migrating-from-v3"]
+              }
             ]
           }
         ]
@@ -748,6 +907,63 @@
   },
   "redirects": [
     {
+      "source": "/vault",
+      "destination": "/deploy-environment-variables"
+    },
+    {
+      "source": "/webhooks/sources",
+      "destination": "/webhooks/verification"
+    },
+    {
+      "source": "/webhooks/public-beta",
+      "destination": "/webhooks/overview"
+    },
+    {
+      "source": "/guides/frameworks/webhooks-guides-overview",
+      "destination": "/webhooks/overview"
+    },
+    {
+      "source": "/guides/examples/stripe-webhook",
+      "destination": "/webhooks/providers/stripe"
+    },
+    {
+      "source": "/guides/examples/hookdeck-webhook",
+      "destination": "/webhooks/providers/hookdeck"
+    },
+    {
+      "source": "/webhooks/providers/notion",
+      "destination": "/webhooks/providers"
+    },
+    {
+      "source": "/webhooks/providers/brex",
+      "destination": "/webhooks/providers"
+    },
+    {
+      "source": "/webhooks/providers/intercom",
+      "destination": "/webhooks/providers"
+    },
+    {
+      "source": "/webhooks/providers/composio",
+      "destination": "/webhooks/providers"
+    },
+    {
+      "source": "/webhooks/providers/zoom",
+      "destination": "/webhooks/providers"
+    },
+    {
+      "source": "/examples/stripe-webhook",
+      "destination": "/webhooks/providers/stripe"
+    },
+    {
+      "source": "/examples/hookdeck-webhook",
+      "destination": "/webhooks/providers/hookdeck"
+    },
+    {
+      "source": "/webhooks/private-beta",
+      "destination": "/webhooks/overview",
+      "permanent": true
+    },
+    {
       "source": "/queue-concurrency",
       "destination": "/concurrency",
       "permanent": true
@@ -788,7 +1004,11 @@
     },
     {
       "source": "/v3/upgrading-from-v2",
-      "destination": "/guides/use-cases/upgrading-from-v2"
+      "destination": "/migrating-from-v3"
+    },
+    {
+      "source": "/guides/use-cases/upgrading-from-v2",
+      "destination": "/migrating-from-v3"
     },
     {
       "source": "/open-source-self-hosting",
@@ -839,6 +1059,26 @@
       "destination": "/guides/introduction"
     },
     {
+      "source": "/examples",
+      "destination": "/guides/introduction"
+    },
+    {
+      "source": "/known-issues",
+      "destination": "/troubleshooting"
+    },
+    {
+      "source": "/notifications",
+      "destination": "/realtime/overview"
+    },
+    {
+      "source": "/tasks-regular",
+      "destination": "/tasks/overview"
+    },
+    {
+      "source": "/migration-defer",
+      "destination": "/quick-start"
+    },
+    {
       "source": "/examples/:slug*",
       "destination": "/guides/examples/:slug*"
     },
@@ -864,7 +1104,7 @@
     },
     {
       "source": "/frontend/react-hooks/realtime",
-      "destination": "/realtime/react-hooks/realtime"
+      "destination": "/realtime/react-hooks/subscribe"
     },
     {
       "source": "/frontend/react-hooks/triggering",

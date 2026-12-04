@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { env } from "~/env.server";
 import { eventRepository } from "./eventRepository.server";
 import { type IEventRepository, type TraceEventOptions } from "./eventRepository.types";
@@ -5,9 +6,10 @@ import { prisma } from "~/db.server";
 import { runStore } from "../runStore.server";
 import { controlPlaneResolver } from "~/v3/runOpsMigration/controlPlaneResolver.server";
 import { logger } from "~/services/logger.server";
-import { FEATURE_FLAG } from "../featureFlags";
 import { flag } from "../featureFlags.server";
 import { getTaskEventStore } from "../taskEventStore.server";
+import { resolveEventStore } from "./resolveEventStore.server";
+import { LEGACY_FLAG_STORE_WARNING } from "./effectiveEventStore";
 import { clickhouseFactory } from "~/services/clickhouse/clickhouseFactoryInstance.server";
 
 export const EVENT_STORE_TYPES = {
@@ -17,6 +19,17 @@ export const EVENT_STORE_TYPES = {
 } as const;
 
 export type EventStoreType = (typeof EVENT_STORE_TYPES)[keyof typeof EVENT_STORE_TYPES];
+
+let legacyFlagStoreWarned = false;
+
+function warnLegacyFlagStore() {
+  if (legacyFlagStoreWarned) {
+    return;
+  }
+
+  legacyFlagStoreWarned = true;
+  logger.warn(LEGACY_FLAG_STORE_WARNING);
+}
 /**
  * Async variant of {@link resolveEventRepositoryForStore}. Awaits the factory's
  * registry readiness before returning the ClickHouse event repository; for
@@ -55,13 +68,14 @@ export async function getConfiguredEventRepository(
     throw new Error("Organization not found when configuring event repository");
   }
 
-  // resolveTaskEventRepositoryFlag checks:
-  // 1. organization.featureFlags (highest priority)
-  // 2. global feature flags (via flags() function)
-  // 3. env.EVENT_REPOSITORY_DEFAULT_STORE (fallback)
-  const taskEventStore = await resolveTaskEventRepositoryFlag(
-    (organization.featureFlags as Record<string, unknown> | null) ?? undefined
-  );
+  // Org override, then the global flag, then EVENT_REPOSITORY_DEFAULT_STORE
+  const taskEventStore = await resolveEventStore({
+    featureFlags: (organization.featureFlags as Record<string, unknown> | null) ?? undefined,
+    flag,
+    defaultStore: env.EVENT_REPOSITORY_DEFAULT_STORE,
+    v1RerouteEnabled: env.EVENT_REPOSITORY_V1_REROUTE_ENABLED,
+    onLegacyFlagStore: warnLegacyFlagStore,
+  });
 
   if (taskEventStore === EVENT_STORE_TYPES.CLICKHOUSE_V2) {
     const { repository: resolvedRepository } =
@@ -83,7 +97,15 @@ export async function getEventRepository(
   featureFlags: Record<string, unknown> | undefined,
   parentStore: string | undefined
 ): Promise<{ repository: IEventRepository; store: string }> {
-  const taskEventStore = parentStore ?? (await resolveTaskEventRepositoryFlag(featureFlags));
+  // New runs store the effective value, so the legacy v1 store stops spreading through old trees
+  const taskEventStore = await resolveEventStore({
+    parentStore,
+    featureFlags,
+    flag,
+    defaultStore: env.EVENT_REPOSITORY_DEFAULT_STORE,
+    v1RerouteEnabled: env.EVENT_REPOSITORY_V1_REROUTE_ENABLED,
+    onLegacyFlagStore: warnLegacyFlagStore,
+  });
 
   // Non-ClickHouse stores (e.g. the "taskEvent" DB default for Postgres-backed
   // runs, or the legacy "postgres" value) resolve to the Prisma event repo.
@@ -110,24 +132,15 @@ export async function getEventRepository(
   }
 }
 
-async function resolveTaskEventRepositoryFlag(
-  featureFlags: Record<string, unknown> | undefined
-): Promise<"clickhouse" | "clickhouse_v2" | "postgres"> {
-  const flagResult = await flag({
-    key: FEATURE_FLAG.taskEventRepository,
-    defaultValue: env.EVENT_REPOSITORY_DEFAULT_STORE,
-    overrides: featureFlags,
-  });
+const runDebugLogsOff = new AsyncLocalStorage<true>();
 
-  if (flagResult === "clickhouse_v2") {
-    return "clickhouse_v2";
-  }
-
-  if (flagResult === "clickhouse") {
-    return "clickhouse";
-  }
-
-  return flagResult;
+/**
+ * Runs `fn` with run debug events dropped for everything it triggers. Buffered task windows use it:
+ * the consumer creates many runs per second, and recording each one's creation snapshot (a run
+ * lookup plus an event write) was the biggest single cost of a window trigger.
+ */
+export function withoutRunDebugLogs<T>(fn: () => Promise<T>): Promise<T> {
+  return runDebugLogsOff.run(true, fn);
 }
 
 export async function recordRunDebugLog(
@@ -148,7 +161,7 @@ export async function recordRunDebugLog(
       error?: unknown;
     }
 > {
-  if (env.EVENT_REPOSITORY_DEBUG_LOGS_DISABLED) {
+  if (env.EVENT_REPOSITORY_DEBUG_LOGS_DISABLED || runDebugLogsOff.getStore()) {
     // drop debug events silently
     return {
       success: true,

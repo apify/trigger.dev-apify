@@ -7,7 +7,7 @@
 // argument, does not compile. That is the whole point of the shape. An untyped forwarder would let
 // both mistakes through, because a pass-through has no other behaviour to catch them.
 //
-// Seven members are overloaded. Their overloads are declared so callers keep the full contract, and
+// Five members are overloaded. Their overloads are declared so callers keep the full contract, and
 // their single implementation signature is the one place a cast appears: TypeScript cannot express
 // one body that satisfies an overload set without it.
 //
@@ -26,7 +26,7 @@ import type {
 } from "@trigger.dev/database";
 import type { TaskRunError } from "@trigger.dev/core/v3/schemas";
 import type { Residency, ShardKey } from "@trigger.dev/core/v3/isomorphic";
-import type { SnapshotReadContext, SnapshotRoute } from "./snapshotResidency.js";
+import type { SnapshotReadContext, SnapshotRoute, SnapshotRouteWire } from "./snapshotResidency.js";
 import type {
   ClearIdempotencyKeyInput,
   CompletionSnapshotInput,
@@ -36,22 +36,40 @@ import type {
   CreateFailedRunInput,
   CreateRunInput,
   ExpireSnapshotInput,
-  FinalizeRunData,
   ForWaitpointCompletionContext,
   IdempotencyKeyRunMatch,
   LatestExecutionSnapshotRead,
+  LockedRun,
   LockRunData,
   PromotePendingVersionArgs,
   ReadClient,
   RescheduleSnapshotInput,
   RewriteDebouncedRunData,
   RunStore,
+  StateHeldCheckpointInput,
   TaskRunWithWaitpoint,
   WaitpointColocationOptions,
 } from "./types.js";
 
 export class DelegatingRunStore implements RunStore {
   constructor(protected readonly delegate: RunStore) {}
+
+  getWaitpointKeyScope(ownerId?: string): string {
+    return this.delegate.getWaitpointKeyScope(ownerId);
+  }
+
+  getWaitpointKeyScopes(): string[] {
+    return this.delegate.getWaitpointKeyScopes();
+  }
+
+  runInWaitpointKeyTransaction<R>(
+    ownerId: string | undefined,
+    organizationId: string,
+    acceptUntil: number,
+    fn: (store: RunStore, tx: PrismaClientOrTransaction) => Promise<R>
+  ): Promise<R> {
+    return this.delegate.runInWaitpointKeyTransaction(ownerId, organizationId, acceptUntil, fn);
+  }
 
   runInTransaction<R>(
     runId: string | undefined,
@@ -80,7 +98,12 @@ export class DelegatingRunStore implements RunStore {
 
   startAttempt<S extends Prisma.TaskRunSelect>(
     runId: string,
-    data: { attemptNumber: number; executedAt?: Date; isWarmStart: boolean },
+    data: {
+      attemptNumber: number;
+      executedAt?: Date;
+      isWarmStart: boolean;
+      annotations?: Prisma.InputJsonValue;
+    },
     args: { select: S },
     tx?: PrismaClientOrTransaction
   ): Promise<Prisma.TaskRunGetPayload<{ select: S }>> {
@@ -114,10 +137,14 @@ export class DelegatingRunStore implements RunStore {
 
   requeueRun<S extends Prisma.TaskRunSelect>(
     runId: string,
-    args: { select: S },
+    args: { select: S; workerQueue?: string },
     tx?: PrismaClientOrTransaction
   ): Promise<Prisma.TaskRunGetPayload<{ select: S }>> {
     return this.delegate.requeueRun(runId, args, tx);
+  }
+
+  markRunWaitpointsOnStore(runId: string): Promise<void> {
+    return this.delegate.markRunWaitpointsOnStore(runId);
   }
 
   recordBulkActionMembership(
@@ -158,27 +185,6 @@ export class DelegatingRunStore implements RunStore {
     return this.delegate.failRunPermanently(runId, data, args, tx);
   }
 
-  finalizeRun<S extends Prisma.TaskRunSelect>(
-    runId: string,
-    data: FinalizeRunData,
-    args: { select: S },
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{ select: S }>>;
-  finalizeRun<I extends Prisma.TaskRunInclude>(
-    runId: string,
-    data: FinalizeRunData,
-    args: { include: I },
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{ include: I }>>;
-  finalizeRun(
-    runId: string,
-    data: FinalizeRunData,
-    tx?: PrismaClientOrTransaction
-  ): Promise<TaskRun>;
-  finalizeRun(...args: unknown[]): unknown {
-    return (this.delegate.finalizeRun as (...a: unknown[]) => unknown).apply(this.delegate, args);
-  }
-
   expireRun<S extends Prisma.TaskRunSelect>(
     runId: string,
     data: {
@@ -205,7 +211,7 @@ export class DelegatingRunStore implements RunStore {
     runId: string,
     data: LockRunData,
     tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{}>> {
+  ): Promise<LockedRun> {
     return this.delegate.lockRunToWorker(runId, data, tx);
   }
 
@@ -371,22 +377,6 @@ export class DelegatingRunStore implements RunStore {
     );
   }
 
-  findRunOrThrowOnPrimary<S extends Prisma.TaskRunSelect>(
-    where: Prisma.TaskRunWhereInput,
-    args: { select: S }
-  ): Promise<Prisma.TaskRunGetPayload<{ select: S }>>;
-  findRunOrThrowOnPrimary<I extends Prisma.TaskRunInclude>(
-    where: Prisma.TaskRunWhereInput,
-    args: { include: I }
-  ): Promise<Prisma.TaskRunGetPayload<{ include: I }>>;
-  findRunOrThrowOnPrimary(where: Prisma.TaskRunWhereInput): Promise<TaskRun>;
-  findRunOrThrowOnPrimary(...args: unknown[]): unknown {
-    return (this.delegate.findRunOrThrowOnPrimary as (...a: unknown[]) => unknown).apply(
-      this.delegate,
-      args
-    );
-  }
-
   findRuns<S extends Prisma.TaskRunSelect>(
     args: {
       where: Prisma.TaskRunWhereInput;
@@ -490,6 +480,10 @@ export class DelegatingRunStore implements RunStore {
     return this.delegate.readSnapshotRoute(runId, organizationId);
   }
 
+  settlePendingUnit(runId: string): Promise<void> {
+    return this.delegate.settlePendingUnit(runId);
+  }
+
   findSnapshotCompletedWaitpointIds(
     snapshotId: string,
     client?: ReadClient,
@@ -520,10 +514,6 @@ export class DelegatingRunStore implements RunStore {
 
   findWaitpointConnectedRunIds(waitpointId: string, client?: ReadClient): Promise<string[]> {
     return this.delegate.findWaitpointConnectedRunIds(waitpointId, client);
-  }
-
-  findWaitpointCompletedSnapshotIds(waitpointId: string, client?: ReadClient): Promise<string[]> {
-    return this.delegate.findWaitpointCompletedSnapshotIds(waitpointId, client);
   }
 
   blockRunWithWaitpointEdges(params: {
@@ -599,13 +589,6 @@ export class DelegatingRunStore implements RunStore {
     return this.delegate.updateWaitpoint(args, tx, opts);
   }
 
-  updateManyWaitpoints(
-    args: Prisma.WaitpointUpdateManyArgs,
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.BatchPayload> {
-    return this.delegate.updateManyWaitpoints(args, tx);
-  }
-
   markWaitpointCompleted(
     waitpointId: string,
     completion: {
@@ -658,6 +641,18 @@ export class DelegatingRunStore implements RunStore {
     client?: ReadClient
   ): Promise<Prisma.TaskRunCheckpointGetPayload<{}> | null> {
     return this.delegate.findTaskRunCheckpointById(checkpointId, ownerRunId, client);
+  }
+
+  createStateHeldCheckpoint(
+    data: StateHeldCheckpointInput,
+    ownerRunId: string,
+    snapshotRoute: SnapshotRouteWire
+  ): Promise<Prisma.TaskRunCheckpointGetPayload<{}>> {
+    return this.delegate.createStateHeldCheckpoint(data, ownerRunId, snapshotRoute);
+  }
+
+  markBatchWaitpointOnStore(batchId: string, waitpointId: string): Promise<void> {
+    return this.delegate.markBatchWaitpointOnStore(batchId, waitpointId);
   }
 
   createBatchTaskRun(
@@ -721,29 +716,6 @@ export class DelegatingRunStore implements RunStore {
     client?: ReadClient
   ): Promise<number> {
     return this.delegate.countBatchTaskRunItems(where, client);
-  }
-
-  updateManyBatchTaskRunItems(
-    args: Prisma.BatchTaskRunItemUpdateManyArgs,
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.BatchPayload> {
-    return this.delegate.updateManyBatchTaskRunItems(args, tx);
-  }
-
-  findManyBatchTaskRunItems<I extends Prisma.BatchTaskRunItemInclude = {}>(
-    where: { taskRunId?: string; batchTaskRunId?: string },
-    args?: { include?: I },
-    client?: ReadClient
-  ): Promise<Prisma.BatchTaskRunItemGetPayload<{ include: I }>[]> {
-    return this.delegate.findManyBatchTaskRunItems(where, args, client);
-  }
-
-  findBatchTaskRunItem<I extends Prisma.BatchTaskRunItemInclude = {}>(
-    where: { batchTaskRunId: string; taskRunId?: string },
-    args?: { include?: I },
-    client?: ReadClient
-  ): Promise<Prisma.BatchTaskRunItemGetPayload<{ include: I }> | null> {
-    return this.delegate.findBatchTaskRunItem(where, args, client);
   }
 
   upsertWaitpointTag(

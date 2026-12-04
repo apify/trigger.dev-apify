@@ -11,20 +11,18 @@ Should the burden ever get too much, we'd be happy to see you on [Trigger.dev cl
 
 **Warning:** This guide alone is unlikely to result in a production-ready deployment. Security, scaling, and reliability concerns are not fully addressed here.
 
-## What's new?
+## What's included
 
-Goodbye v3, hello v4! We made quite a few changes:
-
-- **Much simpler setup.** The provider and coordinator are now combined into a single supervisor. No more startup scripts, just `docker compose up`.
-- **Automatic container cleanup.** The supervisor will automatically clean up containers that are no longer needed.
-- **Support for multiple worker machines.** This is a big one, and we're very excited about it! You can now scale your workers horizontally as needed.
-- **Resource limits enforced by default.** This means that tasks will be limited to the total CPU and RAM of the machine preset, preventing noisy neighbours.
-- **No direct Docker socket access.** The compose file now comes with [Docker Socket Proxy](https://github.com/Tecnativa/docker-socket-proxy) by default. Yes, you want this.
-- **No host networking.** All containers are now running with network isolation, using only the network access they need.
-- **No checkpoint support.** This was only ever experimental when self-hosting and not recommended. It caused a bunch of issues. We decided to focus on the core features instead.
-- **Built-in container registry and object storage.** You can now deploy and execute tasks without needing third party services for this.
-- **Improved CLI commands.** You don't need any additional flags to deploy anymore, and there's a new command to easily `switch` between profiles.
-- **Whitelisting for GitHub OAuth.** Any whitelisted email addresses will now also apply to sign ins via GitHub, unlike v3 where they only applied to magic links.
+- **Single supervisor.** The supervisor manages worker containers, so there are no startup scripts: just `docker compose up`.
+- **Automatic container cleanup.** The supervisor cleans up containers that are no longer needed.
+- **Multiple worker machines.** You can scale your workers horizontally as needed.
+- **Resource limits enforced by default.** Tasks are limited to the total CPU and RAM of their machine preset, preventing noisy neighbours.
+- **No direct Docker socket access.** The compose file comes with [Docker Socket Proxy](https://github.com/Tecnativa/docker-socket-proxy) by default.
+- **No host networking.** All containers run with network isolation, using only the network access they need.
+- **No checkpoint support.** Checkpoints are not available when self-hosting.
+- **Built-in container registry and object storage.** You can deploy and execute tasks without third party services for these.
+- **Simple CLI setup.** You don't need any additional flags to deploy, and you can `switch` between profiles.
+- **Whitelisting for GitHub OAuth.** Whitelisted email addresses apply to sign ins via GitHub as well as magic links.
 
 ## Requirements
 
@@ -257,7 +255,7 @@ This will prompt for the password. Afterwards, the deploy command should work as
 
 ## Object storage
 
-This is mainly used for large payloads and outputs. There are a few simple steps to follow to get started.
+This is mainly used for large payloads and outputs. It also holds [buffered task](/self-hosting/buffered-tasks) items until their windows run, which needs a store with conditional writes. There are a few simple steps to follow to get started.
 
 ### Default settings
 
@@ -364,6 +362,8 @@ We patch the latest released version line only, so keep an eye on new releases t
 
 You can also lock the versions of the bundled services, for example with `CLICKHOUSE_IMAGE_TAG`. If you do, or if you bring your own ClickHouse via `CLICKHOUSE_URL`, note that Trigger.dev requires ClickHouse 25.8 or newer.
 
+The optional `LOGS_SEARCH_INSERT_ASYNC` setting defaults to `false` and requires ClickHouse 26.2 or newer when enabled. Leave it disabled on ClickHouse 25.8.
+
 <Note>
   The bundled ClickHouse uses the official `clickhouse/clickhouse-server` image, and your existing
   data volume carries over automatically on upgrade. If you pinned `CLICKHOUSE_IMAGE_TAG` to a
@@ -388,6 +388,68 @@ EVENT_REPOSITORY_DEFAULT_STORE=clickhouse_v2
 ```
 
 This only affects new runs; existing runs continue to read from wherever their events were originally stored.
+
+### Move from the legacy clickhouse store
+
+The legacy `clickhouse` store (the `task_events_v1` table) is retired. If you set `EVENT_REPOSITORY_DEFAULT_STORE=clickhouse`, your webapp now writes and reads `clickhouse_v2` instead and logs a warning at startup. Events recorded in `task_events_v1` stay there but no longer show in the dashboard until you copy them over.
+
+<Steps titleSize="h4">
+  <Step title="Switch to clickhouse_v2">
+    Switch the store in your `.env` and restart the webapp:
+
+    ```bash .env
+    EVENT_REPOSITORY_DEFAULT_STORE=clickhouse_v2
+    ```
+  </Step>
+  <Step title="List the days to copy">
+    List the days that hold legacy events. The bundled ClickHouse container already sets `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD`, and `clickhouse-client` reads them, so no credentials are needed:
+
+    ```bash
+    docker compose exec clickhouse clickhouse-client -q \
+      "SELECT toDate(start_time) AS day, count() FROM trigger_dev.task_events_v1 GROUP BY day ORDER BY day"
+    ```
+  </Step>
+  <Step title="Save the copy query">
+    Save the copy query as `copy-task-events-v1.sql`. It copies one day and skips events already in `task_events_v2`, so it's safe to run again if it's interrupted:
+
+    ```sql copy-task-events-v1.sql
+    INSERT INTO trigger_dev.task_events_v2
+      (environment_id, organization_id, project_id, task_identifier, run_id, start_time,
+       trace_id, span_id, parent_span_id, message, kind, status, attributes_text,
+       metadata, duration, expires_at, inserted_at)
+    SELECT
+      environment_id, organization_id, project_id, task_identifier, run_id, start_time,
+      trace_id, span_id, parent_span_id, message, kind, status, attributes_text,
+      metadata, duration, expires_at, toDateTime64(start_time, 3)
+    FROM trigger_dev.task_events_v1
+    WHERE toDate(start_time) = {day:Date}
+      AND (trace_id, span_id, start_time, kind, status) NOT IN (
+        SELECT trace_id, span_id, start_time, kind, status
+        FROM trigger_dev.task_events_v2
+        WHERE inserted_at >= {day:Date} AND inserted_at < {day:Date} + INTERVAL 8 DAY
+          AND toDate(start_time) = {day:Date}
+      );
+    ```
+  </Step>
+  <Step title="Copy each day">
+    Run it once per day from step 2, oldest first:
+
+    ```bash
+    docker compose exec -T clickhouse clickhouse-client --param_day=2026-08-01 \
+      --multiquery < copy-task-events-v1.sql
+    ```
+  </Step>
+  <Step title="Check a copied run">
+    Open a run from one of the copied days and check its trace and logs show.
+  </Step>
+</Steps>
+
+Copying one day at a time keeps memory use bounded on large tables. A future release removes `task_events_v1`, so copy anything you want to keep before then.
+
+<Note>
+  `EVENT_REPOSITORY_V1_REROUTE_ENABLED=0` keeps the legacy store while you migrate. It's
+  temporary and will be removed in a future release.
+</Note>
 
 ## Realtime streams
 

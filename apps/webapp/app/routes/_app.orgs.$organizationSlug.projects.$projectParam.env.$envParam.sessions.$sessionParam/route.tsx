@@ -1,11 +1,12 @@
 import { BoltIcon, BoltSlashIcon } from "@heroicons/react/20/solid";
-import { BookOpenIcon, CheckIcon } from "@heroicons/react/24/solid";
-
+import { CheckIcon } from "@heroicons/react/24/solid";
+import { useLoaderData, useLocation, useParams } from "@remix-run/react";
 import { type LoaderFunctionArgs } from "@remix-run/server-runtime";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Clipboard, ClipboardCheck } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { typedjson, useTypedLoaderData } from "remix-typedjson";
+import { useIsPast } from "~/hooks/useIsPast";
 import simplur from "simplur";
 import { z } from "zod";
 import { AIChatIcon } from "~/assets/icons/AIChatIcon";
@@ -15,9 +16,11 @@ import { MoveToBottomIcon } from "~/assets/icons/MoveToBottomIcon";
 import { MoveToTopIcon } from "~/assets/icons/MoveToTopIcon";
 import { TextInlineIcon } from "~/assets/icons/TextInlineIcon";
 import { TextWrapIcon } from "~/assets/icons/TextWrapIcon";
+import { DocsHeaderButton } from "~/components/DocsPanel";
 import { CodeBlock } from "~/components/code/CodeBlock";
 import { PageBody } from "~/components/layout/AppLayout";
 import { Button, LinkButton } from "~/components/primitives/Buttons";
+import { Callout } from "~/components/primitives/Callout";
 import { CopyableText } from "~/components/primitives/CopyableText";
 import { DateTime } from "~/components/primitives/DateTime";
 import { Dialog, DialogTrigger } from "~/components/primitives/Dialog";
@@ -28,6 +31,7 @@ import {
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
+  type ResizableSnapshot,
 } from "~/components/primitives/Resizable";
 import { Spinner } from "~/components/primitives/Spinner";
 import { TabButton, TabContainer } from "~/components/primitives/Tabs";
@@ -46,8 +50,13 @@ import {
   TaskRunStatusCombo,
 } from "~/components/runs/v3/TaskRunStatus";
 import { TranscriptDownloadButton } from "~/components/sessions/v1/TranscriptDownloadButton";
+import {
+  type ConversationTranscript,
+  useConversationTranscript,
+} from "~/components/sessions/v1/useConversationTranscript";
 import { CloseSessionDialog } from "~/components/sessions/v1/CloseSessionDialog";
 import { SessionStatusCombo } from "~/components/sessions/v1/SessionStatus";
+import { HandoverRunsTabDetail } from "~/components/sessions/v1/SessionHandover";
 import { $replica } from "~/db.server";
 import { useEnvironment } from "~/hooks/useEnvironment";
 import { useOrganization } from "~/hooks/useOrganizations";
@@ -58,6 +67,25 @@ import { redirectWithErrorMessage } from "~/models/message.server";
 import { findProjectBySlug } from "~/models/project.server";
 import { findEnvironmentBySlug } from "~/models/runtimeEnvironment.server";
 import { SessionPresenter } from "~/presenters/v3/SessionPresenter.server";
+import { SessionTraceTab } from "~/components/sessions/v1/trace/SessionTraceTab";
+import { useSessionViewAnalytics } from "~/components/sessions/v1/trace/useSessionViewAnalytics";
+import { SessionRunInspector } from "~/components/sessions/v1/trace/SessionRunInspector";
+import {
+  SessionPanelStoreProvider,
+  useSessionRead,
+} from "~/components/sessions/v1/trace/sessionPanelStore";
+import {
+  currentSessionDetails,
+  type SessionDetailsData,
+} from "~/components/sessions/v1/sessionDetails";
+import { useSessionTraceSelection } from "~/components/sessions/v1/trace/useSessionTraceSelection";
+import {
+  SESSION_TREE_AUTOSAVE_ID,
+  resolveSessionPageView,
+  sessionRunTitle,
+  type SessionPageView,
+} from "~/components/sessions/v1/trace/sessionTraceView";
+import { getResizableSnapshot } from "~/services/resizablePanel.server";
 import { tryCatch } from "@trigger.dev/core/utils";
 import { S2RealtimeStreams } from "~/services/realtime/s2realtimeStreams.server";
 import {
@@ -70,22 +98,24 @@ import {
   type StreamChunk,
   useRealtimeStream,
 } from "~/routes/resources.orgs.$organizationSlug.projects.$projectParam.env.$envParam.runs.$runParam.streams.$streamKey/route";
-import { requireUserId } from "~/services/session.server";
+import { requireUser } from "~/services/session.server";
 import { type SessionStatus } from "~/services/sessionsRepository/sessionsRepository.server";
 import { cn } from "~/utils/cn";
 import { throwNotFound } from "~/utils/httpErrors";
 import {
-  docsPath,
   EnvironmentParamSchema,
   v3RunPath,
   v3RunsPath,
+  v3SessionRunsPath,
   v3SessionsPath,
+  v3SessionTranscriptPath,
 } from "~/utils/pathBuilder";
 import { sessionsAgentPageContext } from "~/components/dashboard-agent/suggested-prompts";
 import { WhenAgentUnavailable } from "~/components/dashboard-agent/WhenAgentUnavailable";
 import type { Handle } from "~/utils/handle";
 
 import { pageMeta } from "~/utils/pageTitle";
+import { shouldRevalidateSessionPage } from "./shouldRevalidateSessionPage";
 
 const ParamsSchema = EnvironmentParamSchema.extend({
   sessionParam: z.string(),
@@ -95,10 +125,13 @@ export const handle: Handle = {
   agentPageContext: (data) => sessionsAgentPageContext(data),
 };
 
+export { shouldRevalidateSessionPage as shouldRevalidate };
+
 export const meta = pageMeta(({ params }) => [params.sessionParam ?? "Session", "Sessions"]);
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
-  const userId = await requireUserId(request);
+  const user = await requireUser(request);
+  const userId = user.id;
   const { projectParam, organizationSlug, envParam, sessionParam } = ParamsSchema.parse(params);
 
   const project = await findProjectBySlug(organizationSlug, projectParam, userId);
@@ -111,6 +144,15 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     throwNotFound("Environment not found");
   }
 
+  // Opening on the Trace tab skips the transcript; the Conversation tab fetches it when shown.
+  const searchParams = new URL(request.url).searchParams;
+  const opensOnConversation =
+    resolveSessionPageView({
+      view: searchParams.get("view") ?? undefined,
+      raw: searchParams.get("raw") ?? undefined,
+      channel: searchParams.get("channel") ?? undefined,
+    }) === "conversation";
+
   const presenter = new SessionPresenter($replica);
   const session = await presenter.call({
     userId,
@@ -118,6 +160,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     sessionParam,
     projectExternalRef: project.externalRef,
     environmentSlug: environment.slug,
+    readTranscript: opensOnConversation,
   });
 
   if (!session) {
@@ -147,18 +190,40 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     }
   }
 
-  return typedjson({ session, channels, loadedAt: Date.now() });
+  const traceTreeSnapshot = await getResizableSnapshot(request, SESSION_TREE_AUTOSAVE_ID);
+
+  return typedjson({
+    session,
+    channels,
+    transcriptRead: opensOnConversation,
+    traceTreeSnapshot,
+    loadedAt: Date.now(),
+  });
 };
 
 export default function Page() {
-  const { session, channels, loadedAt } = useTypedLoaderData<typeof loader>();
+  // The store is shared by the Trace tab and the side panel, so the page reads it below the provider.
+  // A link to another session (a sub-agent's) keeps this route mounted: start a new store for it.
+  const { sessionParam } = useParams();
+  return (
+    <SessionPanelStoreProvider key={sessionParam}>
+      <SessionPage />
+    </SessionPanelStoreProvider>
+  );
+}
+
+function SessionPage() {
+  const { session, channels, transcriptRead, traceTreeSnapshot, loadedAt } =
+    useTypedLoaderData<typeof loader>();
   const organization = useOrganization();
   const project = useProject();
   const environment = useEnvironment();
 
-  const isExpired = session.expiresAt != null && new Date(session.expiresAt).getTime() < loadedAt;
+  // On the Trace tab, its runs polls keep the session details current; the newer read wins.
+  const details = currentSessionDetails(session, useSessionRead(useLoaderData<typeof loader>()));
+  const isExpired = useIsPast(details.expiresAt, loadedAt);
   const status: SessionStatus =
-    session.closedAt != null ? "CLOSED" : isExpired ? "EXPIRED" : "ACTIVE";
+    details.closedAt != null ? "CLOSED" : isExpired ? "EXPIRED" : "ACTIVE";
 
   const displayId = session.externalId ?? session.friendlyId;
   const sessionsPath = v3SessionsPath(organization, project, environment);
@@ -177,20 +242,20 @@ export default function Page() {
         />
         <PageAccessories>
           <WhenAgentUnavailable>
-            <LinkButton
-              variant={"docs/small"}
-              LeadingIcon={BookOpenIcon}
-              to={docsPath("/ai-chat/sessions")}
-            >
-              Sessions docs
-            </LinkButton>
+            <DocsHeaderButton path="/ai-chat/sessions">Sessions docs</DocsHeaderButton>
           </WhenAgentUnavailable>
         </PageAccessories>
       </NavBar>
       <PageBody scrollable={false}>
         <ResizablePanelGroup orientation="horizontal" className="max-h-full">
           <ResizablePanel id="session-conversation" min={"300px"}>
-            <ConversationPane session={session} channels={channels} />
+            <SessionLeftPane
+              session={session}
+              channels={channels}
+              transcriptRead={transcriptRead}
+              traceTreeSnapshot={traceTreeSnapshot}
+              sessionOpen={status === "ACTIVE"}
+            />
           </ResizablePanel>
           <ResizableHandle id="session-handle" />
           <ResizablePanel
@@ -199,7 +264,12 @@ export default function Page() {
             default="420px"
             className="overflow-hidden"
           >
-            <InspectorPane session={session} status={status} isExpired={isExpired} />
+            <InspectorPane
+              session={session}
+              details={details}
+              status={status}
+              isExpired={isExpired}
+            />
           </ResizablePanel>
         </ResizablePanelGroup>
       </PageBody>
@@ -209,7 +279,201 @@ export default function Page() {
 
 type LoadedSession = ReturnType<typeof useTypedLoaderData<typeof loader>>["session"];
 
-function ConversationPane({ session, channels }: { session: LoadedSession; channels: string[] }) {
+// Trace and Conversation tabs.
+function SessionLeftPane({
+  session,
+  channels,
+  transcriptRead,
+  traceTreeSnapshot,
+  sessionOpen,
+}: {
+  session: LoadedSession;
+  channels: string[];
+  transcriptRead: boolean;
+  traceTreeSnapshot: ResizableSnapshot | undefined;
+  /** Closed and expired sessions start no more runs. */
+  sessionOpen: boolean;
+}) {
+  const organization = useOrganization();
+  const project = useProject();
+  const environment = useEnvironment();
+  const { replace } = useSearchParams();
+  const view = useSessionPageView();
+  const track = useSessionViewAnalytics();
+  // Kept here so switching tabs doesn't fetch it again.
+  const transcript = useSessionTranscript({
+    session,
+    channels,
+    transcriptRead,
+    shown: view === "conversation",
+  });
+
+  // Each tab mounts the first time it's shown and then stays mounted, so switching back keeps
+  // its state and the conversation stream never stops.
+  const [opened, setOpened] = useState(() => ({
+    trace: view === "trace",
+    conversation: view === "conversation",
+  }));
+  if (!opened[view]) setOpened({ ...opened, [view]: true });
+
+  const showView = (next: SessionPageView) => {
+    if (next === view) return;
+    if (next === "conversation") track("conversation_opened");
+    replace({ view: next });
+  };
+
+  // Arrow keys, Home and End move between the tabs and show the one they land on.
+  const onTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const next = tabViewForKey(view, event.key);
+    if (!next) return;
+    event.preventDefault();
+    showView(next);
+    document.getElementById(sessionTabId(next))?.focus();
+  };
+
+  return (
+    <div className="grid h-full max-h-full grid-rows-[auto_1fr] overflow-hidden bg-background-bright">
+      <div role="tablist" aria-label="Session view" className="border-b border-grid-bright px-3">
+        <TabContainer className="-mb-px">
+          {SESSION_PAGE_VIEWS.map((tab) => (
+            <TabButton
+              key={tab}
+              id={sessionTabId(tab)}
+              role="tab"
+              aria-selected={view === tab}
+              aria-controls={sessionTabPanelId(tab)}
+              tabIndex={view === tab ? 0 : -1}
+              isActive={view === tab}
+              layoutId="session-left-view"
+              onClick={() => showView(tab)}
+              onKeyDown={onTabKeyDown}
+            >
+              {tab === "trace" ? "Trace" : "Conversation"}
+            </TabButton>
+          ))}
+        </TabContainer>
+      </div>
+      <div className="relative min-h-0 overflow-hidden">
+        {opened.trace && (
+          <SessionTabPanel view="trace" active={view === "trace"}>
+            <SessionTraceTab
+              key={session.friendlyId}
+              runsPath={v3SessionRunsPath(organization, project, environment, session)}
+              taskIdentifier={session.taskIdentifier}
+              treeSnapshot={traceTreeSnapshot}
+              active={view === "trace"}
+              sessionOpen={sessionOpen}
+            />
+          </SessionTabPanel>
+        )}
+        {opened.conversation && (
+          <SessionTabPanel view="conversation" active={view === "conversation"}>
+            <ConversationPane
+              session={session}
+              channels={channels}
+              transcript={transcript}
+              active={view === "conversation"}
+            />
+          </SessionTabPanel>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// The hidden tab stays laid out (not display:none), so its scroll positions and panel sizes
+// survive, but it can't be focused or clicked.
+function SessionTabPanel({
+  view,
+  active,
+  children,
+}: {
+  view: SessionPageView;
+  active: boolean;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.inert = !active;
+  }, [active]);
+  return (
+    <div
+      ref={ref}
+      id={sessionTabPanelId(view)}
+      role="tabpanel"
+      aria-labelledby={sessionTabId(view)}
+      aria-hidden={!active}
+      className={cn("absolute inset-0", !active && "invisible")}
+    >
+      {children}
+    </div>
+  );
+}
+
+const SESSION_PAGE_VIEWS: SessionPageView[] = ["trace", "conversation"];
+
+const sessionTabId = (view: SessionPageView) => `session-tab-${view}`;
+const sessionTabPanelId = (view: SessionPageView) => `session-tabpanel-${view}`;
+
+function tabViewForKey(view: SessionPageView, key: string): SessionPageView | undefined {
+  const index = SESSION_PAGE_VIEWS.indexOf(view);
+  const last = SESSION_PAGE_VIEWS.length - 1;
+  switch (key) {
+    case "ArrowRight":
+      return SESSION_PAGE_VIEWS[index === last ? 0 : index + 1];
+    case "ArrowLeft":
+      return SESSION_PAGE_VIEWS[index === 0 ? last : index - 1];
+    case "Home":
+      return SESSION_PAGE_VIEWS[0];
+    case "End":
+      return SESSION_PAGE_VIEWS[last];
+    default:
+      return undefined;
+  }
+}
+
+/** The saved transcript, wanted while the rendered conversation is shown (Raw and channels don't use it). */
+function useSessionTranscript({
+  session,
+  channels,
+  transcriptRead,
+  shown,
+}: {
+  session: LoadedSession;
+  channels: string[];
+  transcriptRead: boolean;
+  shown: boolean;
+}) {
+  const organization = useOrganization();
+  const project = useProject();
+  const environment = useEnvironment();
+  const { value } = useSearchParams();
+  const channelParam = value("channel");
+  return useConversationTranscript({
+    transcriptPath: v3SessionTranscriptPath(
+      organization,
+      project,
+      environment,
+      session.agentView.sessionId
+    ),
+    loaderSeed: session.agentView.transcriptSeed,
+    loaderFailed: session.agentView.transcriptFailed,
+    transcriptRead,
+    wanted: shown && value("raw") !== "1" && !(channelParam && channels.includes(channelParam)),
+  });
+}
+
+function ConversationPane({
+  session,
+  channels,
+  transcript,
+  active = true,
+}: {
+  session: LoadedSession;
+  channels: string[];
+  transcript: ConversationTranscript;
+  active?: boolean;
+}) {
   const organization = useOrganization();
   const project = useProject();
   const environment = useEnvironment();
@@ -218,16 +482,20 @@ function ConversationPane({ session, channels }: { session: LoadedSession; chann
   const channelParam = value("channel");
   const activeChannel = channelParam && channels.includes(channelParam) ? channelParam : undefined;
 
+  const handovers = session.runs.flatMap((entry) => (entry.handover ? [entry.handover] : []));
+
   const sessionId = session.agentView.sessionId;
   const encodedSession = encodeURIComponent(sessionId);
   const sessionResourceBase = `/resources/orgs/${organization.slug}/projects/${project.slug}/env/${environment.slug}/sessions/${encodedSession}/realtime/v1`;
 
+  // Both keep `?view=conversation` so clearing Raw or a channel doesn't switch to the Trace tab.
   const setView = useCallback(
-    (raw: boolean) => replace({ raw: raw ? "1" : undefined, channel: undefined }),
+    (raw: boolean) =>
+      replace({ raw: raw ? "1" : undefined, channel: undefined, view: "conversation" }),
     [replace]
   );
   const selectChannel = useCallback(
-    (channel: string) => replace({ channel, raw: undefined }),
+    (channel: string) => replace({ channel, raw: undefined, view: "conversation" }),
     [replace]
   );
 
@@ -266,8 +534,34 @@ function ConversationPane({ session, channels }: { session: LoadedSession; chann
       ) : (
         <>
           <ConversationUtilityBar isRaw={isRaw} onChangeView={setView} {...utilityBarProps} />
+          {transcript.ready && transcript.failed && (
+            <Callout
+              variant="warning"
+              className="mx-3 mt-2 w-auto"
+              cta={
+                <Button variant="secondary/small" onClick={transcript.retry}>
+                  Retry
+                </Button>
+              }
+            >
+              Couldn't load earlier messages. Only the latest ones are shown.
+            </Callout>
+          )}
           <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-surface-control">
-            <AgentView key={session.agentView.sessionId} agentView={session.agentView} />
+            {/* The view reads its seed when it subscribes, so it mounts once the seed is in. */}
+            {transcript.ready ? (
+              <AgentView
+                key={session.agentView.sessionId}
+                agentView={{ ...session.agentView, transcriptSeed: transcript.seed }}
+                paused={!active}
+                handovers={handovers}
+              />
+            ) : (
+              <div className="flex items-center justify-center gap-2 py-6">
+                <Spinner className="size-4" />
+                <Paragraph variant="small/dimmed">Loading conversation…</Paragraph>
+              </div>
+            )}
           </div>
         </>
       )}
@@ -802,12 +1096,57 @@ function MergedStreamRow({
   );
 }
 
+/** The tab the URL asks for; the loader works it out from the request the same way. */
+function useSessionPageView() {
+  const { value } = useSearchParams();
+  return resolveSessionPageView({
+    view: value("view"),
+    raw: value("raw"),
+    channel: value("channel"),
+  });
+}
+
 function InspectorPane({
   session,
+  details,
   status,
   isExpired,
 }: {
   session: LoadedSession;
+  details: SessionDetailsData;
+  status: SessionStatus;
+  isExpired: boolean;
+}) {
+  // A selected run or span replaces the session details.
+  const { selection, setSelection } = useSessionTraceSelection();
+  const organization = useOrganization();
+  const project = useProject();
+  const environment = useEnvironment();
+  const onTraceTab = useSessionPageView() === "trace";
+  if (selection.kind !== "session") {
+    return (
+      <SessionRunInspector
+        selection={selection}
+        runsPath={v3SessionRunsPath(organization, project, environment, session)}
+        onTraceTab={onTraceTab}
+        onClose={() => setSelection({ kind: "session" })}
+      />
+    );
+  }
+
+  return (
+    <SessionDetailsPane session={session} details={details} status={status} isExpired={isExpired} />
+  );
+}
+
+function SessionDetailsPane({
+  session,
+  details,
+  status,
+  isExpired,
+}: {
+  session: LoadedSession;
+  details: SessionDetailsData;
   status: SessionStatus;
   isExpired: boolean;
 }) {
@@ -859,9 +1198,9 @@ function InspectorPane({
       </div>
       <div className="overflow-y-auto px-3 py-3 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-surface-control">
         {tab === "overview" ? (
-          <OverviewTab session={session} status={status} isExpired={isExpired} />
+          <OverviewTab session={session} details={details} status={status} isExpired={isExpired} />
         ) : tab === "runs" ? (
-          <RunsTab session={session} status={status} allRunsPath={allRunsPath} />
+          <RunsTab runs={details.runs} status={status} allRunsPath={allRunsPath} />
         ) : (
           <MetadataTab session={session} />
         )}
@@ -872,10 +1211,12 @@ function InspectorPane({
 
 function OverviewTab({
   session,
+  details,
   status,
   isExpired,
 }: {
   session: LoadedSession;
+  details: SessionDetailsData;
   status: SessionStatus;
   isExpired: boolean;
 }) {
@@ -883,7 +1224,10 @@ function OverviewTab({
   const project = useProject();
   const environment = useEnvironment();
   const isAdmin = useHasAdminAccess();
-  const sessionsPath = v3SessionsPath(organization, project, environment);
+  // Closing reloads this page as it is: same tab, view and selection.
+  const { pathname, search } = useLocation();
+  const lockToVersion = sessionLockToVersion(session.triggerConfig);
+  const currentVersion = details.currentRun?.version;
 
   return (
     <div className="flex flex-col gap-4">
@@ -903,7 +1247,7 @@ function OverviewTab({
               <CloseSessionDialog
                 sessionParam={session.friendlyId}
                 environmentId={environment.id}
-                redirectPath={`${sessionsPath}/${session.friendlyId}`}
+                redirectPath={`${pathname}${search}`}
               />
             </Dialog>
           )}
@@ -952,25 +1296,35 @@ function OverviewTab({
           initiallyAvailable={!!session.agentView.transcriptSeed}
           resourcePath={`/resources/orgs/${organization.slug}/projects/${project.slug}/env/${environment.slug}/sessions/${encodeURIComponent(session.friendlyId)}/transcript-download`}
         />
-        {session.currentRun ? (
+        {details.currentRun ? (
           <Property.Item>
             <Property.Label>Current run</Property.Label>
             <Property.Value>
               <span className="flex flex-col gap-0.5">
                 <TextLink
                   to={v3RunPath(organization, project, environment, {
-                    friendlyId: session.currentRun.friendlyId,
+                    friendlyId: details.currentRun.friendlyId,
                   })}
                   className="font-mono text-sm"
                 >
-                  {session.currentRun.friendlyId}
+                  {details.currentRun.friendlyId}
                 </TextLink>
-                <SimpleTooltip
-                  button={<TaskRunStatusCombo status={session.currentRun.status} />}
-                  content={descriptionForTaskRunStatus(session.currentRun.status)}
-                  disableHoverableContent
-                  buttonClassName="w-fit"
-                />
+                {details.currentRun.status ? (
+                  <SimpleTooltip
+                    button={<TaskRunStatusCombo status={details.currentRun.status} />}
+                    content={descriptionForTaskRunStatus(details.currentRun.status)}
+                    disableHoverableContent
+                    buttonClassName="w-fit"
+                  />
+                ) : null}
+                {currentVersion ? (
+                  <span className="text-xs text-text-dimmed">
+                    On <span className="tabular-nums text-text-bright">{currentVersion}</span>
+                    {lockToVersion && lockToVersion !== currentVersion
+                      ? `. The skew protection threshold moved it past the lockToVersion pin (${lockToVersion}).`
+                      : null}
+                  </span>
+                ) : null}
               </span>
             </Property.Value>
           </Property.Item>
@@ -998,30 +1352,30 @@ function OverviewTab({
         <Property.Item>
           <Property.Label>Updated</Property.Label>
           <Property.Value>
-            <DateTime date={session.updatedAt} />
+            <DateTime date={details.updatedAt} />
           </Property.Value>
         </Property.Item>
-        {session.expiresAt ? (
+        {details.expiresAt ? (
           <Property.Item>
             <Property.Label>{isExpired ? "Expired" : "Expires"}</Property.Label>
             <Property.Value>
-              <DateTime date={session.expiresAt} />
+              <DateTime date={details.expiresAt} />
             </Property.Value>
           </Property.Item>
         ) : null}
-        {session.closedAt ? (
+        {details.closedAt ? (
           <Property.Item>
             <Property.Label>Closed</Property.Label>
             <Property.Value>
-              <DateTime date={session.closedAt} />
+              <DateTime date={details.closedAt} />
             </Property.Value>
           </Property.Item>
         ) : null}
-        {session.closedReason ? (
+        {details.closedReason ? (
           <Property.Item>
             <Property.Label>Close reason</Property.Label>
             <Property.Value>
-              <span className="text-xs">{session.closedReason}</span>
+              <span className="text-xs">{details.closedReason}</span>
             </Property.Value>
           </Property.Item>
         ) : null}
@@ -1068,11 +1422,11 @@ function MetadataTab({ session }: { session: LoadedSession }) {
 }
 
 function RunsTab({
-  session,
+  runs,
   status,
   allRunsPath,
 }: {
-  session: LoadedSession;
+  runs: SessionDetailsData["runs"];
   status: SessionStatus;
   allRunsPath: string;
 }) {
@@ -1080,7 +1434,7 @@ function RunsTab({
   const project = useProject();
   const environment = useEnvironment();
 
-  if (session.runs.length === 0) {
+  if (runs.length === 0) {
     return <Paragraph variant="small/dimmed">No runs yet.</Paragraph>;
   }
 
@@ -1096,21 +1450,31 @@ function RunsTab({
           View all runs
         </LinkButton>
       </TimelineRow>
-      {session.runs.map((entry, idx) => {
-        const isLast = idx === session.runs.length - 1;
+      {runs.map((entry, idx) => {
+        const isLast = idx === runs.length - 1;
         const runPath = entry.run
           ? v3RunPath(organization, project, environment, {
               friendlyId: entry.run.friendlyId,
             })
           : undefined;
+        const handover = entry.handover;
+        const title = handover
+          ? { text: "Moved mid-reply", capitalize: false }
+          : sessionRunTitle(entry.reason);
         return (
           <TimelineRow key={entry.id} isLast={isLast}>
-            <span className="text-sm font-medium text-text-bright">
-              <span className="capitalize">{entry.reason}</span> run
+            <span
+              className={cn(
+                "text-sm font-medium text-text-bright",
+                title.capitalize && "capitalize"
+              )}
+            >
+              {title.text}
             </span>
             <span className="text-xs text-text-dimmed">
               <DateTime date={entry.triggeredAt} />
             </span>
+            {handover ? <HandoverRunsTabDetail handover={handover} /> : null}
             {entry.run && runPath ? (
               <>
                 <SimpleTooltip
@@ -1176,4 +1540,9 @@ function TimelineRow({
       </div>
     </div>
   );
+}
+
+function sessionLockToVersion(triggerConfig: unknown): string | undefined {
+  const value = (triggerConfig as { lockToVersion?: unknown } | null)?.lockToVersion;
+  return typeof value === "string" ? value : undefined;
 }

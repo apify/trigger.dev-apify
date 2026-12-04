@@ -1,8 +1,10 @@
 import type {
   CheckpointInput,
+  ContinueRunExecutionResult,
   CreateCheckpointResult,
-  ExecutionResult,
 } from "@trigger.dev/core/v3";
+import { validateCheckpointLocation } from "@trigger.dev/core/v3";
+import { encodeCheckpointMetadata } from "../checkpointMetadata.js";
 import { CheckpointId } from "@trigger.dev/core/v3/isomorphic";
 import type { PrismaClientOrTransaction } from "@trigger.dev/database";
 import { sendNotificationToWorker } from "../eventBus.js";
@@ -10,17 +12,24 @@ import { isCheckpointable, isPendingExecuting } from "../statuses.js";
 import type { ExecutionSnapshotSystem } from "./executionSnapshotSystem.js";
 import {
   getLatestExecutionSnapshot,
+  executionDataFromSnapshot,
   executionResultFromSnapshot,
 } from "./executionSnapshotSystem.js";
 import type { SystemResources } from "./systems.js";
 import { snapshotRouteFromSnapshot } from "@internal/run-store";
-import { ServiceValidationError } from "../errors.js";
+import { LatestExecutionSnapshotNotFoundError, ServiceValidationError } from "../errors.js";
 import type { EnqueueSystem } from "./enqueueSystem.js";
+import { cycleAnchorSnapshotId } from "./waitpointSystem.js";
+
+/** The description of the EXECUTING snapshot `continueRunExecution` writes. */
+export const CONTINUED_AFTER_SUSPENDED_DESCRIPTION = "Run was continued after being suspended";
 
 export type CheckpointSystemOptions = {
   resources: SystemResources;
   executionSnapshotSystem: ExecutionSnapshotSystem;
   enqueueSystem: EnqueueSystem;
+  waitpointStoreEnabled?: (organizationId: string) => boolean | Promise<boolean>;
+  checkpointStoreEnabled?: (organizationId: string) => boolean | Promise<boolean>;
 };
 
 export class CheckpointSystem {
@@ -44,6 +53,7 @@ export class CheckpointSystem {
     checkpoint,
     workerId,
     runnerId,
+    environmentId,
     tx,
   }: {
     runId: string;
@@ -51,12 +61,16 @@ export class CheckpointSystem {
     checkpoint: CheckpointInput;
     workerId?: string;
     runnerId?: string;
+    environmentId?: string;
     tx?: PrismaClientOrTransaction;
   }): Promise<CreateCheckpointResult> {
     const prisma = tx ?? this.$.prisma;
 
     return await this.$.runLock.lock("createCheckpoint", [runId], async () => {
       const snapshot = await getLatestExecutionSnapshot(prisma, runId, this.$.runStore);
+      if (environmentId !== undefined && snapshot.environmentId !== environmentId) {
+        throw new LatestExecutionSnapshotNotFoundError(runId);
+      }
 
       const isValidSnapshot =
         // Case 1: The provided snapshotId matches the current snapshot
@@ -124,6 +138,44 @@ export class CheckpointSystem {
         };
       }
 
+      const validLocation = validateCheckpointLocation(checkpoint);
+
+      if (!validLocation.ok) {
+        this.$.logger.error("Tried to createCheckpoint with an invalid location", {
+          runId,
+          snapshotId: snapshot.id,
+          checkpointType: checkpoint.type,
+          location: checkpoint.location.slice(0, 64),
+          error: validLocation.error,
+        });
+
+        this.$.eventBus.emit("incomingCheckpointDiscarded", {
+          time: new Date(),
+          run: {
+            id: runId,
+          },
+          checkpoint: {
+            discardReason: "Invalid checkpoint location",
+            metadata: checkpoint,
+          },
+          snapshot: {
+            id: snapshot.id,
+            executionStatus: snapshot.executionStatus,
+          },
+        });
+
+        return {
+          ok: false as const,
+          error: "Invalid checkpoint location",
+        };
+      }
+
+      // The checkpoint flag's own lookup, only for a MemoryDB-only run, after the discard checks.
+      const snapshotRoute = snapshotRouteFromSnapshot(snapshot);
+      const stateHeld =
+        snapshotRoute.residency === "redis-primary" &&
+        (await this.options.checkpointStoreEnabled?.(snapshot.organizationId)) === true;
+
       // Get the run (run-ops scalars only) and update the status; the control-plane env is
       // resolved separately so the run-ops DB can split without a cross-provider join.
       const run = await this.$.runStore.suspendForCheckpoint(
@@ -181,21 +233,19 @@ export class CheckpointSystem {
       // Create the checkpoint through the run-ops store (routed by owning run id). When a caller
       // supplied a tx distinct from the base client, pass it through so the write stays atomic with
       // that transaction; otherwise the store resolves it on its own client (passthrough in single-DB).
-      const taskRunCheckpoint = await this.$.runStore.createTaskRunCheckpoint(
-        {
-          data: {
-            ...CheckpointId.generate(),
-            type: checkpoint.type,
-            location: checkpoint.location,
-            imageRef: checkpoint.imageRef,
-            reason: checkpoint.reason,
-            runtimeEnvironmentId: env.id,
-            projectId: env.projectId,
-          },
-        },
-        run.id,
-        tx ? prisma : undefined
-      );
+      const data = {
+        ...CheckpointId.generate(),
+        type: checkpoint.type,
+        location: checkpoint.location,
+        imageRef: checkpoint.imageRef,
+        reason: checkpoint.reason,
+        metadata: encodeCheckpointMetadata(checkpoint.digest),
+        runtimeEnvironmentId: env.id,
+        projectId: env.projectId,
+      };
+      const taskRunCheckpoint = stateHeld
+        ? await this.$.runStore.createStateHeldCheckpoint(data, run.id, snapshotRoute)
+        : await this.$.runStore.createTaskRunCheckpoint({ data }, run.id, tx ? prisma : undefined);
 
       if (snapshot.executionStatus === "QUEUED_EXECUTING") {
         // Enqueue the run again
@@ -209,13 +259,15 @@ export class CheckpointSystem {
             metadata: snapshot.metadata,
           },
           previousSnapshotId: snapshot.id,
-          snapshotRoute: snapshotRouteFromSnapshot(snapshot),
+          previousSnapshot: snapshot,
+          snapshotRoute,
           batchId: snapshot.batchId ?? undefined,
           completedWaitpoints: snapshot.completedWaitpoints.map((waitpoint) => ({
             id: waitpoint.id,
             index: waitpoint.index,
           })),
           checkpoint: taskRunCheckpoint,
+          checkpointStore: stateHeld ? "state" : undefined,
         });
 
         this.$.logger.debug("Releasing concurrency for run because it was checkpointed", {
@@ -236,16 +288,32 @@ export class CheckpointSystem {
           checkpoint: taskRunCheckpoint,
         } satisfies CreateCheckpointResult;
       } else {
+        // An unwired capability check returns false synchronously.
+        const storeEnabled =
+          (snapshot.executionStatus === "EXECUTING_WITH_WAITPOINTS" ||
+            snapshot.executionStatus === "SUSPENDED") &&
+          this.options.waitpointStoreEnabled?.(env.organizationId);
         //create a new execution snapshot, with the checkpoint
         const newSnapshot = await this.executionSnapshotSystem.createExecutionSnapshot(prisma, {
           run,
           snapshot: {
             executionStatus: "SUSPENDED",
             description: "Run was suspended after creating a checkpoint.",
-            metadata: snapshot.metadata,
+            metadata:
+              storeEnabled && (await storeEnabled) === true
+                ? {
+                    ...(snapshot.metadata &&
+                    typeof snapshot.metadata === "object" &&
+                    !Array.isArray(snapshot.metadata)
+                      ? snapshot.metadata
+                      : {}),
+                    waitpointCycleAnchor: cycleAnchorSnapshotId(snapshot),
+                  }
+                : snapshot.metadata,
           },
           previousSnapshotId: snapshot.id,
-          snapshotRoute: snapshotRouteFromSnapshot(snapshot),
+          previousSnapshot: snapshot,
+          snapshotRoute,
           batchId: snapshot.batchId ?? undefined,
           completedWaitpoints: snapshot.completedWaitpoints.map((waitpoint) => ({
             id: waitpoint.id,
@@ -256,6 +324,7 @@ export class CheckpointSystem {
           projectId: snapshot.projectId,
           organizationId: snapshot.organizationId,
           checkpointId: taskRunCheckpoint.id,
+          checkpointStore: stateHeld ? "state" : undefined,
           workerId,
           runnerId,
         });
@@ -298,7 +367,7 @@ export class CheckpointSystem {
     runnerId?: string;
     environmentId?: string;
     tx?: PrismaClientOrTransaction;
-  }): Promise<ExecutionResult> {
+  }): Promise<ContinueRunExecutionResult> {
     const prisma = tx ?? this.$.prisma;
 
     return await this.$.runLock.lock("continueRunExecution", [runId], async () => {
@@ -310,6 +379,34 @@ export class CheckpointSystem {
       );
 
       if (snapshot.id !== snapshotId) {
+        // A retry of a continue that already succeeded: that request created this snapshot, but
+        // its response never reached the runner (e.g. it was cut off while the handler kept
+        // running). Answer the retry with the same result instead of failing the run.
+        if (
+          snapshot.executionStatus === "EXECUTING" &&
+          snapshot.description === CONTINUED_AFTER_SUSPENDED_DESCRIPTION &&
+          snapshot.previousSnapshotId === snapshotId &&
+          (snapshot.runnerId ?? undefined) === runnerId
+        ) {
+          this.$.logger.info("continueRunExecution: already continued from this snapshot", {
+            runId,
+            snapshotId,
+            latestSnapshotId: snapshot.id,
+          });
+
+          // The runner is alive but can only act on this snapshot once it has this response, and
+          // its heartbeats still name the previous snapshot, so they don't extend this one. Give
+          // it a fresh heartbeat window, and tell the worker again in case the first notification
+          // was lost.
+          await this.executionSnapshotSystem.enqueueHeartbeatIfNeeded(snapshot);
+          await sendNotificationToWorker({ runId, snapshot, eventBus: this.$.eventBus });
+
+          return {
+            ...executionResultFromSnapshot(snapshot),
+            executionData: executionDataFromSnapshot(snapshot),
+          } satisfies ContinueRunExecutionResult;
+        }
+
         throw new ServiceValidationError(
           "Snapshot ID doesn't match the latest snapshot in continueRunExecution",
           400,
@@ -386,9 +483,10 @@ export class CheckpointSystem {
         run,
         snapshot: {
           executionStatus: "EXECUTING",
-          description: "Run was continued after being suspended",
+          description: CONTINUED_AFTER_SUSPENDED_DESCRIPTION,
         },
         previousSnapshotId: snapshot.id,
+        previousSnapshot: snapshot,
         snapshotRoute: snapshotRouteFromSnapshot(snapshot),
         environmentId: snapshot.environmentId,
         environmentType: snapshot.environmentType,
@@ -405,7 +503,14 @@ export class CheckpointSystem {
 
       return {
         ...executionResultFromSnapshot(newSnapshot),
-      } satisfies ExecutionResult;
+        // What `snapshots/since` would return for the new snapshot, read from the primary, so the
+        // runner can resume without fetching it. It carries the waitpoints it was created with.
+        executionData: executionDataFromSnapshot({
+          ...newSnapshot,
+          checkpoint: null,
+          completedWaitpoints: snapshot.completedWaitpoints,
+        }),
+      } satisfies ContinueRunExecutionResult;
     });
   }
 }

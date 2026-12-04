@@ -92,7 +92,7 @@ export const myChatAgent = chat
     id: "my-chat",
     run: async ({ messages, clientData, signal, streamText }) => {
       return streamText({
-        model: clientData?.model ?? "openai/gpt-4o-mini",
+        model: clientData?.model ?? "openai/gpt-6-luna",
         messages,
         abortSignal: signal,
         stopWhen: stepCountIs(15),
@@ -161,7 +161,7 @@ export const agent = chat
     id: "agent",
     run: async ({ messages, clientData, signal, streamText }) => {
       return streamText({
-        model: clientData?.model ?? anthropic("claude-haiku-4-5"),
+        model: clientData?.model ?? anthropic("claude-haiku-5-5"),
         messages,
         abortSignal: signal,
         stopWhen: stepCountIs(15),
@@ -177,9 +177,13 @@ const harness = mockChatAgent(agent, {
 });
 ```
 
+`clientData` reaches `run()` and the callbacks an agent can call a model from: `prepareMessages`, `onValidateMessages`, `onAction`, `onTurnComplete`, `onCompacted`, the compaction `shouldCompact` and `summarize` callbacks (between steps and between turns, also through `chat.MessageAccumulator` and `chat.createSession` turns), and the `pendingMessages` `onReceived` and `onInjected` callbacks. Read the mock model from `clientData` in each of them and those calls stay offline.
+
+In a hand-rolled `chat.customAgent` loop that doesn't use `chat.createSession`, the SDK has no turn to read from. `conversation.prepareStep()` then calls the inner `summarize` without `chatId`, `turn` or `clientData`, so close over `clientData` when you build the `summarize` config. Pass `{ chatId, turn, clientData }` to `conversation.compactIfNeeded()` for the outer compaction.
+
 ## Driving turns
 
-The harness exposes one method per chat trigger. Each waits for the next `trigger:turn-complete` chunk before resolving.
+The harness exposes one method per chat trigger. Each waits for the next `trigger:turn-complete` chunk, and for the turn's post-turn hooks (`onTurnComplete` and the transcript save) to finish, before resolving. You can assert on what those hooks recorded right after the `await`.
 
 ### sendMessage
 
@@ -240,7 +244,7 @@ Each turn returns:
 ```ts
 type MockChatAgentTurn = {
   chunks: UIMessageChunk[];   // text-delta, tool-call, etc.
-  rawChunks: unknown[];       // includes control chunks (turn-complete, errors)
+  rawChunks: unknown[];       // includes control chunks (turn-complete, errors), not turn markers
 };
 ```
 
@@ -283,9 +287,6 @@ const agent = chat.agent({
 const harness = mockChatAgent(agent, { chatId: "t" });
 await harness.sendMessage(userMessage("hi"));
 
-// onTurnComplete fires after the turn-complete chunk is written —
-// give it a tick before asserting.
-await new Promise((r) => setTimeout(r, 20));
 expect(events).toEqual([
   "onChatStart",
   "onTurnStart",
@@ -413,7 +414,6 @@ try {
     role: "user",
     parts: [{ type: "text", text: "where were we?" }],
   });
-  await new Promise((r) => setTimeout(r, 20));
 
   expect(onChatStart).not.toHaveBeenCalled();
   expect(onTurnStart).toHaveBeenCalledTimes(1);
@@ -534,7 +534,7 @@ export const agent = chat.agent({
     });
   },
   run: async ({ messages, signal }) => {
-    return streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal });
+    return streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal });
   },
 });
 ```
@@ -611,6 +611,9 @@ function mockChatAgent(
 | `previousRunId`  | `string`                                                              | `undefined`   | Set `payload.previousRunId` on the initial wire payload. Typically paired with `continuation: true`.   |
 | `snapshot`       | `ChatSnapshotV1`                                                      | `undefined`   | Pre-seed the snapshot the agent reads at run boot (replaces the real S3 GET). Use to drive resume scenarios with prior history. See [Persistence and replay](/ai-chat/patterns/persistence-and-replay) for the production snapshot model. |
 | `setupLocals`    | `({ set }) => void \| Promise<void>`                                   | `undefined`   | Callback invoked before `run()` starts. Use `set(key, value)` to inject server-side dependencies (DB clients, service stubs) that the agent reads via `locals.get()`. |
+| `outAppendLatencyMs` | `number`                                                          | `0`           | Milliseconds each append to the output stream takes to be acknowledged (control records, one-shot appends and the first chunk of each piped stream). For testing timing, such as time to first chunk. |
+| `outPipeLingerMs` | `number`                                                             | `0`           | Milliseconds each piped chunk lingers before it is acknowledged, modelling the writer's batching so a control record written while a step streams can land ahead of that step's tail. |
+| `omitTurnMarkers` | `boolean`                                                            | `false`       | Write no `turn-start` or `turn-join` records, as an agent on an older SDK version does, to test how a client behaves against it. |
 
 ##### Boot modes
 
@@ -643,7 +646,10 @@ The harness's initial wire payload depends on `mode`:
 | `getSnapshot()`                       | The most recently written snapshot, or `undefined` if no snapshot was written.                         |
 | `close()`                             | Send a `close` trigger, abort the signal, wait for `run()` to return. Always call at end of test.      |
 | `allChunks`                           | Every `UIMessageChunk` emitted since the harness was created.                                          |
-| `allRawChunks`                        | Every raw chunk emitted since creation, including control chunks (`trigger:turn-complete`, errors).    |
+| `allRawChunks`                        | Every raw chunk emitted since creation, including control chunks (`trigger:turn-complete`, errors). The `turn-start` and `turn-join` markers the agent writes (see [Which turn a record belongs to](/ai-chat/client-protocol#which-turn-a-record-belongs-to)) are left out, so exact-sequence assertions don't see them; they are in `outRecords`. |
+| `outRecords`                          | The output stream as a reader sees it: every record with its 1-based `seqNum`, its `headers` (a `trigger-control` entry on control records, none on data records), its `chunk` (data records) and the `at` time it was acknowledged (`TestOutRecord`). |
+| `onOutRecord(listener)`               | Call `listener(record)` for each record written to the output stream, after it is in `outRecords`. Returns an unsubscribe function. |
+| `deliverInput(chunk, seqNum)`         | Put a record on `session.in` at an explicit seq, without waiting for a turn, the way the server does for an append from any client. Use it to drive several sends in flight, or to host a real `AgentChat` over a fake fetch. |
 
 ### runInMockTaskContext
 
@@ -675,7 +681,7 @@ await runInMockTaskContext(
 
 - **No network.** The mock task context replaces realtime streams, run metadata, lifecycle managers, and the runtime. Anything that bypasses these (raw `fetch`, direct DB clients) runs against the real network.
 - **Single agent per process.** The resource catalog is process-global; tests within a file are sequential by default. If you parallelize across files, vitest runs each file in its own worker, which avoids registry collisions.
-- **Time-sensitive hooks.** `onTurnComplete` runs *after* the `turn-complete` chunk is written, so `sendMessage()` resolves before that hook finishes. Add a brief `await new Promise((r) => setTimeout(r, 20))` if you need to assert on hook side-effects.
+- **Deferred work.** Turn methods wait for `onTurnComplete`, but not for work you start with `chat.defer()`. That work runs alongside the idle wait, as it does in production, so await your own promise before asserting on it.
 - **No real LLM.** The harness does not call providers — you must inject `MockLanguageModelV3` (or another mock) yourself.
 
 ## Check the deployed behavior

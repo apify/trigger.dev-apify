@@ -1,5 +1,9 @@
-import { ArrowTopRightOnSquareIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
-import { EllipsisHorizontalIcon } from "@heroicons/react/20/solid";
+import {
+  ArrowTopRightOnSquareIcon,
+  ClipboardDocumentIcon,
+  ExclamationTriangleIcon,
+} from "@heroicons/react/24/outline";
+import { CheckIcon, EllipsisHorizontalIcon } from "@heroicons/react/20/solid";
 import {
   Form,
   useFetcher,
@@ -51,6 +55,8 @@ import { SlackIcon } from "~/assets/icons/SlackIcon";
 import { VercelLogo } from "~/components/integrations/VercelLogo";
 import { Avatar } from "~/components/primitives/Avatar";
 import { UserProfilePhoto } from "~/components/UserProfilePhoto";
+import { useCopy } from "~/hooks/useCopy";
+import { useCopyPublicUrl } from "~/hooks/useCopyPublicUrl";
 import { type MatchedEnvironment } from "~/hooks/useEnvironment";
 import { usePageSwitcher } from "~/hooks/useEnvironmentSwitcher";
 import { useFeatureFlags } from "~/hooks/useFeatureFlags";
@@ -85,6 +91,7 @@ import {
   organizationTeamPath,
   organizationVercelIntegrationPath,
   v3BillingLimitsPath,
+  sideMenuPreferencesPath,
   v3BillingPath,
   v3PrivateConnectionsPath,
   v3EnvironmentPath,
@@ -96,9 +103,9 @@ import {
 } from "~/utils/pathBuilder";
 import { FreePlanUsage } from "../billing/FreePlanUsage";
 import { ConnectionIcon, DevPresencePanel, useDevPresence } from "../DevPresence";
-import { NewBadge } from "../FeatureBadges";
+import { BetaBadge } from "../FeatureBadges";
 import { Button, LinkButton } from "../primitives/Buttons";
-import { Dialog, DialogTrigger } from "../primitives/Dialog";
+import { Dialog, DialogContent, DialogTrigger } from "../primitives/Dialog";
 import { type RenderIcon } from "../primitives/Icon";
 import { Paragraph } from "../primitives/Paragraph";
 import { Badge } from "../primitives/Badge";
@@ -111,6 +118,8 @@ import {
   PopoverTrigger,
 } from "../primitives/Popover";
 import { ShortcutKey } from "../primitives/ShortcutKey";
+import { LazyLoad, LazyLoadFailed, lazyWithRetry } from "../primitives/LazyLoad";
+import { Spinner } from "../primitives/Spinner";
 import {
   SimpleTooltip,
   Tooltip,
@@ -122,7 +131,6 @@ import { ShortcutsAutoOpen } from "../Shortcuts";
 import { type FavoritePage } from "~/services/dashboardPreferences.server";
 import { AppearanceMenuItem } from "./AppearanceMenuItem";
 import {
-  CustomizeSidebarDialog,
   type CustomizeSidebarSection,
   type SidebarCustomizationPayload,
 } from "./CustomizeSidebarDialog";
@@ -138,6 +146,7 @@ import {
 } from "./favoritePages";
 import { FavoriteMenuItem } from "./FavoritesSection";
 import { HelpAndFeedback } from "./HelpAndFeedbackPopover";
+import { SlackConnectSideMenuItem } from "~/components/SlackConnect";
 import { NotificationPanel } from "./NotificationPanel";
 import { SideMenuHeader } from "./SideMenuHeader";
 import { SideMenuItem, SideMenuLabel } from "./SideMenuItem";
@@ -151,6 +160,11 @@ import {
   SIDE_MENU_POPOVER_ITEM_LABEL,
   type SideMenuSectionId,
 } from "./sideMenuTypes";
+
+// The customize dialog (and the grid library it drags with) loads when it's opened.
+const CustomizeSidebarDialog = lazyWithRetry(() =>
+  import("./CustomizeSidebarDialog").then((module) => ({ default: module.CustomizeSidebarDialog }))
+);
 
 /** Get the collapsed state for a specific side menu section from user preferences */
 function getSectionCollapsed(
@@ -346,7 +360,7 @@ export function SideMenu({
   const isFreeUser = currentPlan?.v3Subscription?.isPaying === false;
   const isAdmin = useHasAdminAccess();
   const isViewingAsUser = useIsViewingAsUser();
-  const { isManagedCloud } = useFeatures();
+  const { isManagedCloud, alertsConfigured } = useFeatures();
   const featureFlags = useFeatureFlags();
   const incidentStatus = useIncidentStatus();
   const isV3Project = project.engine === "V1";
@@ -370,7 +384,7 @@ export function SideMenu({
     customizeSubmitSeenRef.current = false;
     customizationFetcher.submit(
       { customization: JSON.stringify(payload) },
-      { method: "POST", action: "/resources/preferences/sidemenu" }
+      { method: "POST", action: sideMenuPreferencesPath() }
     );
   };
   useEffect(() => {
@@ -458,7 +472,7 @@ export function SideMenu({
         }
         preferencesFetcher.submit(formData, {
           method: "POST",
-          action: "/resources/preferences/sidemenu",
+          action: sideMenuPreferencesPath(),
         });
         pendingPreferencesRef.current = {};
       }, 500);
@@ -496,7 +510,7 @@ export function SideMenu({
     }
     preferencesFetcher.submit(formData, {
       method: "POST",
-      action: "/resources/preferences/sidemenu",
+      action: sideMenuPreferencesPath(),
     });
     pendingPreferencesRef.current = {};
   };
@@ -749,6 +763,7 @@ export function SideMenu({
     project,
     environment,
     isAdmin,
+    alertsConfigured,
     featureFlags,
     isManagedCloud,
     dashboards: {
@@ -961,11 +976,13 @@ export function SideMenu({
                 inactiveIconColor="text-text-dimmed"
                 to={v3SessionsPath(organization, project, environment)}
                 data-action="sessions"
-                badge={<NewBadge />}
                 isCollapsed={isCollapsed}
                 yieldActiveToFavorite
               />
-              {(user.admin || user.isImpersonating || featureFlags.hasWebhooksAccess) && (
+              {(isManagedCloud ||
+                user.admin ||
+                user.isImpersonating ||
+                featureFlags.hasWebhooksAccess) && (
                 <SideMenuItem
                   name="Webhooks"
                   icon={WebhookIcon}
@@ -973,7 +990,7 @@ export function SideMenu({
                   inactiveIconColor="text-text-dimmed"
                   to={v3WebhooksPath(organization, project, environment)}
                   data-action="webhooks"
-                  badge={<NewBadge />}
+                  badge={<BetaBadge />}
                   isCollapsed={isCollapsed}
                   yieldActiveToFavorite
                 />
@@ -1038,6 +1055,7 @@ export function SideMenu({
             hasIncident={incidentStatus.hasIncident}
             isManagedCloud={incidentStatus.isManagedCloud}
           />
+          <SlackConnectSideMenuItem isCollapsed={isCollapsed} />
           <motion.div
             layout
             transition={{ duration: 0.2, ease: "easeInOut" }}
@@ -1077,17 +1095,32 @@ export function SideMenu({
       >
         {/* Mounted only while open so the modal state re-seeds from current preferences each time */}
         {isCustomizeOpen && (
-          <CustomizeSidebarDialog
-            sections={customizeSections}
-            prefs={{
-              sectionOrder: sideMenuPrefs?.sectionOrder,
-              hiddenItems: sideMenuPrefs?.hiddenItems,
-              sectionItemOrder: sideMenuPrefs?.sectionItemOrder,
-            }}
-            onConfirm={submitSidebarCustomization}
-            isConfirming={isCustomizeConfirmPending}
-            confirmError={customizeError}
-          />
+          <LazyLoad
+            fallback={
+              <DialogContent>
+                <div className="flex h-40 items-center justify-center">
+                  <Spinner />
+                </div>
+              </DialogContent>
+            }
+            errorFallback={
+              <DialogContent>
+                <LazyLoadFailed />
+              </DialogContent>
+            }
+          >
+            <CustomizeSidebarDialog
+              sections={customizeSections}
+              prefs={{
+                sectionOrder: sideMenuPrefs?.sectionOrder,
+                hiddenItems: sideMenuPrefs?.hiddenItems,
+                sectionItemOrder: sideMenuPrefs?.sectionItemOrder,
+              }}
+              onConfirm={submitSidebarCustomization}
+              isConfirming={isCustomizeConfirmPending}
+              confirmError={customizeError}
+            />
+          </LazyLoad>
         )}
       </Dialog>
     </div>
@@ -1137,6 +1170,7 @@ function CustomizableSideMenuSection({
             activeIconColor={item.activeIconColor}
             inactiveIconColor={item.inactiveIconColor ?? "text-text-dimmed"}
             to={item.to}
+            matchPrefix={item.matchPrefix}
             data-action={item.dataAction}
             badge={item.badge}
             isCollapsed={isCollapsed}
@@ -1618,7 +1652,11 @@ function OrgSelector({
         {isCollapsed && (
           <div className="border-t border-grid-bright p-1">
             <SideMenuPopoverSubMenu title="Account" icon={<UserProfilePhoto className="size-5" />}>
-              <AccountMenuItems isAdmin={isAdmin} isImpersonating={isImpersonating} />
+              <AccountMenuItems
+                isAdmin={isAdmin}
+                isImpersonating={isImpersonating}
+                onClose={() => setOrgMenuOpen(false)}
+              />
             </SideMenuPopoverSubMenu>
           </div>
         )}
@@ -1634,11 +1672,14 @@ function OrgSelector({
 function AccountMenuItems({
   isAdmin,
   isImpersonating,
+  onClose,
 }: {
   isAdmin: boolean;
   isImpersonating: boolean;
+  onClose: () => void;
 }) {
   const submit = useSubmit();
+  const copyPublicUrl = useCopyPublicUrl();
   const stopImpersonating = () =>
     submit(null, { action: "/resources/impersonation", method: "delete" });
 
@@ -1680,6 +1721,26 @@ function AccountMenuItems({
                 </div>
               }
               icon={HomeIcon}
+              leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
+              className={SIDE_MENU_POPOVER_ITEM_LABEL}
+            />
+          )}
+          {copyPublicUrl.enabled && (
+            <PopoverMenuItem
+              title={
+                <div className="flex w-full items-center justify-between">
+                  <span>Copy public URL</span>
+                  <ShortcutKey
+                    shortcut={{ modifiers: ["mod", "alt"], key: "l" }}
+                    variant="medium/bright"
+                  />
+                </div>
+              }
+              icon={ChainLinkIcon}
+              onClick={() => {
+                copyPublicUrl.copy();
+                onClose();
+              }}
               leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
               className={SIDE_MENU_POPOVER_ITEM_LABEL}
             />
@@ -1781,7 +1842,11 @@ function AccountMenu({ isAdmin, isImpersonating }: { isAdmin: boolean; isImperso
         style={{ maxHeight: `calc(var(--radix-popover-content-available-height) - 10vh)` }}
       >
         <PopoverSectionHeader title="Account" />
-        <AccountMenuItems isAdmin={isAdmin} isImpersonating={isImpersonating} />
+        <AccountMenuItems
+          isAdmin={isAdmin}
+          isImpersonating={isImpersonating}
+          onClose={() => setIsOpen(false)}
+        />
       </PopoverContent>
     </Popover>
   );
@@ -1806,6 +1871,7 @@ function ProjectSelector({
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const navigation = useNavigation();
   const { urlForProject } = usePageSwitcher();
+  const selectedRef = organization.projects.find((p) => p.id === project.id)?.externalRef;
 
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- This effect intentionally synchronizes local state after an external or lifecycle change.
@@ -1876,6 +1942,7 @@ function ProjectSelector({
             leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
             className={SIDE_MENU_POPOVER_ITEM_LABEL}
           />
+          {selectedRef && <CopyProjectRefMenuItem projectRef={selectedRef} />}
         </div>
         <div className="flex flex-col gap-1 border-t border-grid-bright p-1">
           {organization.projects.map((p) => {
@@ -2240,5 +2307,35 @@ function ResizeHandle({
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
+  );
+}
+
+/** Copies the project ref (used by the CLI, SDK config and docs samples) and shows it on hover. */
+function CopyProjectRefMenuItem({ projectRef }: { projectRef: string }) {
+  const { copy, copied } = useCopy(projectRef);
+  return (
+    <SimpleTooltip
+      asChild
+      side="right"
+      content={<span className="font-mono">{projectRef}</span>}
+      button={
+        // The popover focuses this item on open; only show the tooltip for keyboard focus.
+        <div onFocus={(e) => !e.target.matches(":focus-visible") && e.preventDefault()}>
+          <PopoverMenuItem
+            onClick={copy}
+            title={
+              <>
+                {copied ? "Copied!" : "Copy project ref"}
+                {/* The tooltip describes the wrapper, not this button, so screen readers get the ref here. */}
+                <span className="sr-only"> {projectRef}</span>
+              </>
+            }
+            icon={copied ? CheckIcon : ClipboardDocumentIcon}
+            leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
+            className={SIDE_MENU_POPOVER_ITEM_LABEL}
+          />
+        </div>
+      }
+    />
   );
 }

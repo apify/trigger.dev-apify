@@ -11,11 +11,14 @@ export class ManagedChatResponse {
   private chunks: UIMessageChunk[] = [];
   private original?: UIMessage;
   private fallbackId = generateId();
-  private completedSteps = 0;
-  private dataBoundary = 0;
-  private generationOffset = 0;
+  private openStepToolCallIds = new Set<string>();
+  private finishedToolCallIds = new Set<string>();
+  /** Data written now waits for the step that made these tool calls. */
+  private dataAnchor?: string[];
   private orderedSteps = true;
-  private pendingData: Array<{ chunk: UIMessageChunk; capture: boolean; after: number }> = [];
+  private piping = false;
+  private pendingData: Array<{ chunk: UIMessageChunk; capture: boolean; anchor: string[] }> = [];
+  private toolStepWaiters: Array<{ anchor: string[]; resolve: (finished: boolean) => void }> = [];
 
   constructor(
     private readonly publish: (stream: ReadableStream<UIMessageChunk>) => Promise<unknown>
@@ -38,32 +41,51 @@ export class ManagedChatResponse {
     return this.original?.id === id;
   }
 
-  beginGeneration(): void {
-    this.generationOffset = this.completedSteps;
-    this.dataBoundary = this.completedSteps;
+  /**
+   * Hold data written from now on until the step that made `toolCallIds` has
+   * finished in this stream. Anchored by tool call rather than step count, so
+   * it holds whichever generation made the calls and whenever it is piped. A
+   * generation that is never piped (e.g. nested in a tool) holds its data until
+   * the pipe ends or the response closes.
+   */
+  afterToolStep(toolCallIds: readonly string[]): void {
+    this.dataAnchor =
+      this.orderedSteps &&
+      toolCallIds.length > 0 &&
+      !toolCallIds.some((id) => this.finishedToolCallIds.has(id))
+        ? [...toolCallIds]
+        : undefined;
   }
 
-  afterStep(completedSteps: number): void {
-    this.dataBoundary = this.orderedSteps ? this.generationOffset + completedSteps : 0;
+  /**
+   * Whether the model's step output goes out through this response, so data
+   * written with `writeData` is ordered with it. False before a source is piped
+   * in, and for a raw pipe, which writes the steps on a pipe of its own.
+   */
+  get ordersStepOutput(): boolean {
+    return this.orderedSteps && this.piping;
   }
 
   /** Raw pipes own their output ordering and do not feed this capture. */
   useRawPipe(): void {
     this.orderedSteps = false;
-    this.dataBoundary = 0;
     this.flushPendingData();
   }
 
   private flushPendingData(): void {
-    this.dataBoundary = this.completedSteps;
+    this.dataAnchor = undefined;
     for (const next of this.pendingData.splice(0)) this.write(next.chunk, next.capture);
+  }
+
+  private finished(anchor: readonly string[]): boolean {
+    return anchor.some((id) => this.finishedToolCallIds.has(id));
   }
 
   writeData(chunk: UIMessageChunk): void {
     const capture = chunk.type.startsWith("data-") && !("transient" in chunk && chunk.transient);
     if (this.closed) throw new Error("The managed chat response is closed");
-    if (this.dataBoundary > this.completedSteps) {
-      this.pendingData.push({ chunk, capture, after: this.dataBoundary });
+    if (this.dataAnchor && !this.finished(this.dataAnchor)) {
+      this.pendingData.push({ chunk, capture, anchor: this.dataAnchor });
     } else this.write(chunk, capture);
   }
 
@@ -85,11 +107,21 @@ export class ManagedChatResponse {
     }
     if (capture) this.chunks.push(chunk);
     this.controller!.enqueue(chunk);
-    if (capture && chunk.type === "finish-step") {
-      this.completedSteps++;
-      while (this.pendingData[0] && this.pendingData[0].after <= this.completedSteps) {
-        const next = this.pendingData.shift()!;
-        this.write(next.chunk, next.capture);
+    if (!capture) return;
+    const toolCallId = (chunk as { toolCallId?: unknown }).toolCallId;
+    if (typeof toolCallId === "string") this.openStepToolCallIds.add(toolCallId);
+    if (chunk.type === "finish-step") {
+      for (const id of this.openStepToolCallIds) this.finishedToolCallIds.add(id);
+      if (this.toolStepWaiters.length > 0) {
+        const reached = this.toolStepWaiters.filter((waiter) => this.finished(waiter.anchor));
+        this.toolStepWaiters = this.toolStepWaiters.filter((waiter) => !reached.includes(waiter));
+        for (const waiter of reached) waiter.resolve(true);
+      }
+      this.openStepToolCallIds.clear();
+      if (this.pendingData.length > 0) {
+        const released = this.pendingData.filter((next) => this.finished(next.anchor));
+        this.pendingData = this.pendingData.filter((next) => !released.includes(next));
+        for (const next of released) this.write(next.chunk, next.capture);
       }
     }
   }
@@ -98,6 +130,7 @@ export class ManagedChatResponse {
     source: AsyncIterable<UIMessageChunk> | ReadableStream<UIMessageChunk>,
     signal?: AbortSignal
   ): Promise<void> {
+    this.piping = true;
     const reader = source instanceof ReadableStream ? source.getReader() : undefined;
     const iterator = reader
       ? undefined
@@ -142,6 +175,31 @@ export class ManagedChatResponse {
         this.flushPendingData();
       }
     }
+  }
+
+  /**
+   * Resolves true once the step that made `toolCallIds` has finished in this
+   * stream, so everything up to and including that step is in the output.
+   * False if that has not happened within `timeoutMs`, which is also what a
+   * generation that is not the one being piped gets (one nested in a tool).
+   */
+  whenToolStepFinished(toolCallIds: readonly string[], timeoutMs: number): Promise<boolean> {
+    if (toolCallIds.length === 0) return Promise.resolve(false);
+    if (this.finished(toolCallIds)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const waiter = {
+        anchor: [...toolCallIds],
+        resolve: (finished: boolean) => {
+          clearTimeout(timer);
+          resolve(finished);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.toolStepWaiters = this.toolStepWaiters.filter((next) => next !== waiter);
+        resolve(false);
+      }, timeoutMs);
+      this.toolStepWaiters.push(waiter);
+    });
   }
 
   /** Native reduction of the exact admitted chunks, including same-ID updates. */

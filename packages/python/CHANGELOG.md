@@ -1,5 +1,152 @@
 # @trigger.dev/python
 
+## 4.9.2
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.9.2`
+
+## 4.9.1
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.9.1`
+
+## 4.9.0
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.9.0`
+
+## 4.8.10
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.8.10`
+  - `@trigger.dev/build@4.8.10`
+  - `@trigger.dev/sdk@4.8.10`
+
+## 4.8.9
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.8.9`
+  - `@trigger.dev/build@4.8.9`
+  - `@trigger.dev/sdk@4.8.9`
+
+## 4.8.8
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.8.8`
+  - `@trigger.dev/sdk@4.8.8`
+  - `@trigger.dev/build@4.8.8`
+
+## 4.8.7
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.8.7`
+  - `@trigger.dev/core@4.8.7`
+  - `@trigger.dev/build@4.8.7`
+
+## 4.8.6
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.8.6`
+  - `@trigger.dev/sdk@4.8.6`
+  - `@trigger.dev/build@4.8.6`
+
+## 4.8.5
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/build@4.8.5`
+  - `@trigger.dev/core@4.8.5`
+  - `@trigger.dev/sdk@4.8.5`
+
+## 4.8.4
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.8.4`
+  - `@trigger.dev/core@4.8.4`
+  - `@trigger.dev/build@4.8.4`
+
+## 4.8.3
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.8.3`
+  - `@trigger.dev/core@4.8.3`
+  - `@trigger.dev/build@4.8.3`
+
+## 4.8.2
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.8.2`
+  - `@trigger.dev/core@4.8.2`
+  - `@trigger.dev/build@4.8.2`
+
+## 4.8.1
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/build@4.8.1`
+  - `@trigger.dev/core@4.8.1`
+  - `@trigger.dev/sdk@4.8.1`
+
+## 4.8.0
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.8.0`
+  - `@trigger.dev/core@4.8.0`
+  - `@trigger.dev/build@4.8.0`
+
+## 4.7.6
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/core@4.7.6`
+  - `@trigger.dev/build@4.7.6`
+  - `@trigger.dev/sdk@4.7.6`
+
+## 4.7.5
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.7.5`
+  - `@trigger.dev/core@4.7.5`
+  - `@trigger.dev/build@4.7.5`
+
+## 4.7.4
+
+### Patch Changes
+
+- Updated dependencies:
+  - `@trigger.dev/sdk@4.7.4`
+  - `@trigger.dev/core@4.7.4`
+  - `@trigger.dev/build@4.7.4`
+
 ## 4.7.3
 
 ### Patch Changes

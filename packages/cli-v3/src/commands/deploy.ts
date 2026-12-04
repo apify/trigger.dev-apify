@@ -22,7 +22,7 @@ import { x } from "tinyexec";
 import { z } from "zod";
 import chalk from "chalk";
 import type { CliApiClient } from "../apiClient.js";
-import { buildWorker } from "../build/buildWorker.js";
+import { buildWorker, writeContainerfile } from "../build/buildWorker.js";
 import { resolveAlwaysExternal } from "../build/externals.js";
 import { createContextArchive, getArchiveSize } from "../deploy/archiveContext.js";
 import { createBundleArchive } from "../deploy/bundleArchive.js";
@@ -38,6 +38,7 @@ import {
   nativeOnlyFlagError,
   resolveBuildPath,
 } from "../deploy/buildPath.js";
+import { readCliVersionPolicy, warnAboutCliVersionPolicy } from "../deploy/cliVersionPolicy.js";
 import { S2 } from "@s2-dev/streamstore";
 import { mkdir, readFile, unlink } from "node:fs/promises";
 import {
@@ -46,11 +47,20 @@ import {
   handleTelemetry,
   OutroCommandError,
   SkipLoggingError,
+  exitAfterTracking,
   wrapCommandAction,
 } from "../cli/common.js";
 import { loadConfig } from "../config.js";
-import { authenticateForDeploy, userIdForDeploy } from "../deploy/auth.js";
+import { authenticateForProject, userIdForDeploy } from "../utilities/projectAuth.js";
+import {
+  archivePreviewBranch,
+  runTrustedDeploy,
+  shouldUseGithubOidc,
+  validateTrustedDeployOptions,
+  type NativeBuildClient,
+} from "../deploy/trustedDeploy.js";
 import { buildImage } from "../deploy/buildImage.js";
+import { type DeployEnvironment, resolveDeployEnvironment } from "../deploy/environment.js";
 import {
   checkLogsForErrors,
   checkLogsForWarnings,
@@ -75,15 +85,16 @@ import { resolveLocalEnvVars } from "../utilities/localEnvVars.js";
 import { logger } from "../utilities/logger.js";
 import { getProjectClient, upsertBranch } from "../utilities/session.js";
 import { getTmpDir } from "../utilities/tempDirectories.js";
-import { spinner } from "../utilities/windows.js";
+import { outputEnv, spinner } from "../utilities/windows.js";
 import { login } from "./login.js";
-import { archivePreviewBranch } from "./preview.js";
 import { updateTriggerPackages } from "./update.js";
 
 const DeployCommandOptions = CommonCommandOptions.extend({
+  authMethod: z.enum(["auto", "oidc"]).default("auto"),
   dryRun: z.boolean().default(false),
   skipSyncEnvVars: z.boolean().default(false),
-  env: z.enum(["prod", "staging", "preview", "production"]),
+  env: z.enum(["prod", "staging", "preview", "production"]).optional(),
+  prod: z.boolean().default(false),
   branch: z.string().optional(),
   load: z.boolean().optional(),
   config: z.string().optional(),
@@ -116,7 +127,10 @@ const DeployCommandOptions = CommonCommandOptions.extend({
   forceCompression: z.boolean().default(true),
 });
 
-type DeployCommandOptions = z.infer<typeof DeployCommandOptions>;
+// `env` is resolved from --env, --prod and TRIGGER_ACCESS_TOKEN before the command runs
+export type DeployCommandOptions = Omit<z.infer<typeof DeployCommandOptions>, "env"> & {
+  env: DeployEnvironment;
+};
 
 type Deployment = InitializeDeploymentResponseBody;
 
@@ -125,13 +139,21 @@ export function configureDeployCommand(program: Command) {
     commonOptions(
       program
         .command("deploy")
+        .addOption(
+          new CommandOption(
+            "--auth-method <method>",
+            "Authentication method. OIDC ignores stored credentials and requires GitHub Actions."
+          )
+            .choices(["auto", "oidc"])
+            .default("auto")
+        )
         .description("Deploy your Trigger.dev project to the cloud.")
         .argument("[path]", "The path to the project", ".")
         .option(
           "-e, --env <env>",
-          "Deploy to a specific environment (currently only prod and staging are supported)",
-          "prod"
+          "The environment to deploy to: prod, staging or preview. Defaults to the environment of the API key in TRIGGER_ACCESS_TOKEN, otherwise prod."
         )
+        .option("--prod", "Deploy to the prod environment. Shorthand for --env prod.")
         .option(
           "-b, --branch <branch>",
           "The preview branch to deploy to when passing --env preview. If not provided, we'll detect your git branch."
@@ -327,12 +349,27 @@ export function configureDeployCommand(program: Command) {
 
 async function deployCommand(dir: string, options: unknown) {
   return await wrapCommandAction("deployCommand", DeployCommandOptions, options, async (opts) => {
-    return await _deployCommand(dir, opts);
+    const environment = resolveDeployEnvironment({
+      env: opts.env,
+      prod: opts.prod,
+      accessToken: shouldUseGithubOidc(opts.authMethod, process.env.TRIGGER_ACCESS_TOKEN)
+        ? undefined
+        : process.env.TRIGGER_ACCESS_TOKEN,
+    });
+
+    logger.debug("Resolved deploy environment", environment);
+
+    return await _deployCommand(dir, { ...opts, env: environment.env });
   });
 }
 
 async function _deployCommand(dir: string, options: DeployCommandOptions) {
-  const nativeOnlyError = nativeOnlyFlagError(options);
+  const useOidc = shouldUseGithubOidc(options.authMethod, process.env.TRIGGER_ACCESS_TOKEN);
+  if (useOidc) validateTrustedDeployOptions(options);
+  const nativeOnlyError = nativeOnlyFlagError({
+    ...options,
+    nativeBuildServer: options.nativeBuildServer || useOidc,
+  });
   if (nativeOnlyError) {
     throw new Error(nativeOnlyError);
   }
@@ -358,7 +395,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
   }
 
   if (!options.plain) {
-    intro(`Deploying project${options.skipPromotion ? " (without promotion)" : ""}`);
+    intro(`Deploying to ${options.env}${options.skipPromotion ? " (without promotion)" : ""}`);
   }
 
   if (!options.skipUpdateCheck) {
@@ -370,7 +407,12 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
 
   verifyDirectory(dir, projectPath);
 
-  const authorization = await authenticateForDeploy({
+  if (useOidc) {
+    await runTrustedDeploy(projectPath, options, handleNativeBuildServerDeploy);
+    return;
+  }
+
+  const authorization = await authenticateForProject({
     accessToken: process.env.TRIGGER_ACCESS_TOKEN,
     apiUrl: process.env.TRIGGER_API_URL ?? options.apiUrl,
     profile: options.profile,
@@ -388,11 +430,6 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
         `You must login first. Use the \`login\` CLI command.\n\n${authorization.error}`
       );
     }
-  }
-
-  //coerce env from production to prod
-  if (options.env === "production") {
-    options.env = "prod";
   }
 
   const envVars = resolveLocalEnvVars(options.envFile);
@@ -447,11 +484,10 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     //auto-archive a branch if the PR is merged or closed
     if (gitMeta?.pullRequestState === "merged" || gitMeta?.pullRequestState === "closed") {
       log.message(`Pull request ${gitMeta?.pullRequestNumber} is ${gitMeta?.pullRequestState}.`);
-      const $buildSpinner = spinner();
-      $buildSpinner.start(`Archiving preview branch: "${branch}"`);
-      const result = await archivePreviewBranch(authorization, branch, resolvedConfig.project);
-      $buildSpinner.stop(
-        result ? `Successfully archived "${branch}"` : `Failed to archive "${branch}".`
+      await archivePreviewBranch(
+        { type: "token", ...authorization.auth },
+        branch,
+        resolvedConfig.project
       );
       return;
     }
@@ -467,11 +503,11 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
 
     logger.debug("Upserted branch env", branchEnv);
 
-    log.success(`Using preview branch "${branch}"`);
-
     if (!branchEnv) {
       throw new Error(`Failed to create branch "${branch}"`);
     }
+
+    log.success(`Using preview branch "${branch}"`);
   }
 
   const projectClient = await getProjectClient({
@@ -494,11 +530,19 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     );
   }
 
-  const resolvedBuildPath = await resolveServerBuildPath(
+  const fetchSettings = deploySettingsReader(
     projectClient.client,
     resolvedConfig.project,
-    options
+    options.env
   );
+  const resolvedBuildPath = await resolveServerBuildPath(options, fetchSettings);
+
+  warnAboutCliVersionPolicy(
+    await readCliVersionPolicy(fetchSettings, {
+      attachedToDeployment: isAttachingToExistingDeployment,
+    })
+  );
+
   const buildPath = applyBuildPathOptions(resolvedBuildPath, options);
 
   if (options.dryRun && resolvedBuildPath === "native" && buildPath === "depot") {
@@ -526,6 +570,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
       options,
       userId: userIdForDeploy(authorization),
       gitMeta,
+      branch,
     });
     return;
   }
@@ -591,6 +636,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
       triggeredVia: getTriggeredVia(),
       externalId: options.externalId,
       force: options.force,
+      supportsInstanceBaseImages: true,
     },
     envVars.TRIGGER_EXISTING_DEPLOYMENT_ID
   );
@@ -600,6 +646,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
       dashboardUrl: authorization.dashboardUrl,
       projectRef: resolvedConfig.project,
       env: options.env,
+      branch,
       shortCode: deployment.shortCode,
     });
 
@@ -637,6 +684,13 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
   }
 
   warnAboutCanceledDeployments(deployment.canceledDeployments, options.externalId);
+
+  await applyServerBaseImages({
+    baseImages: deployment.baseImages,
+    outputPath: destination.path,
+    buildManifest,
+    options,
+  });
 
   // When `externalBuildData` is not present the deployment implicitly goes into the local build path
   // which is used in self-hosted setups. There are a few subtle differences between local builds for the cloud
@@ -717,6 +771,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     dashboardUrl: authorization.dashboardUrl,
     projectRef: resolvedConfig.project,
     env: options.env,
+    branch,
     shortCode: deployment.shortCode,
   });
 
@@ -764,6 +819,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     authAccessToken: authorization.auth.accessToken,
     compilationPath: destination.path,
     buildEnvVars: buildManifest.build.env,
+    buildsMachineImages: isLocalBuild && deployment.supportsMachineImages,
     compression: options.compression,
     cacheCompression: options.cacheCompression,
     compressionLevel: options.compressionLevel,
@@ -883,6 +939,7 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     deployment.id,
     {
       imageDigest: buildResult.digest,
+      machineImageDigests: buildResult.machineDigests,
       skipPromotion: options.skipPromotion,
       skipPushToRegistry: skipServerSideRegistryPush,
     },
@@ -1187,19 +1244,59 @@ function buildDeploymentLinks({
   dashboardUrl,
   projectRef,
   env,
+  branch,
   shortCode,
 }: {
   dashboardUrl: string;
   projectRef: string;
   env: DeployCommandOptions["env"];
+  branch: string | undefined;
   shortCode: string;
 }) {
+  const testParams = new URLSearchParams({ environment: env === "staging" ? "stg" : env });
+
+  if (env === "preview" && branch) {
+    testParams.set("branch", branch);
+  }
+
   return {
     rawDeploymentLink: `${dashboardUrl}/projects/v3/${projectRef}/deployments/${shortCode}`,
-    rawTestLink: `${dashboardUrl}/projects/v3/${projectRef}/test?environment=${
-      env === "prod" ? "prod" : "stg"
-    }`,
+    rawTestLink: `${dashboardUrl}/projects/v3/${projectRef}/test?${testParams}`,
   };
+}
+
+async function applyServerBaseImages({
+  baseImages,
+  outputPath,
+  buildManifest,
+  options,
+}: {
+  baseImages: InitializeDeploymentResponseBody["baseImages"];
+  outputPath: string;
+  buildManifest: BuildManifest;
+  options: DeployCommandOptions;
+}) {
+  if (!baseImages) {
+    return;
+  }
+
+  const required = [
+    baseImages.base ? `base ${baseImages.base}` : undefined,
+    baseImages.buildBase ? `build ${baseImages.buildBase}` : undefined,
+  ].filter(Boolean);
+
+  const message = `Building on base images required by this instance: ${required.join(", ")}`;
+
+  if (options.plain) {
+    console.log(message);
+  } else {
+    log.info(message);
+  }
+
+  await writeContainerfile(outputPath, {
+    ...buildManifest,
+    image: { ...buildManifest.image, ...baseImages },
+  });
 }
 
 function warnAboutSkippedBuild(externalId: string | undefined, isPromoted: boolean | undefined) {
@@ -1305,18 +1402,21 @@ function getTriggeredVia(): DeploymentTriggeredVia {
 
 const DEPLOY_SETTINGS_TIMEOUT_MS = 5_000;
 
-async function resolveServerBuildPath(
-  apiClient: CliApiClient,
-  projectRef: string,
-  options: DeployCommandOptions
-): Promise<DeployBuildPath> {
-  const resolved = await resolveBuildPath(options, () =>
-    apiClient.getDeploySettings(
+function deploySettingsReader(apiClient: CliApiClient, projectRef: string, env: string) {
+  let settings: ReturnType<CliApiClient["getDeploySettings"]> | undefined;
+  return () =>
+    (settings ??= apiClient.getDeploySettings(
       projectRef,
-      options.env,
+      env,
       AbortSignal.timeout(DEPLOY_SETTINGS_TIMEOUT_MS)
-    )
-  );
+    ));
+}
+
+async function resolveServerBuildPath(
+  options: DeployCommandOptions,
+  fetchSettings: ReturnType<typeof deploySettingsReader>
+): Promise<DeployBuildPath> {
+  const resolved = await resolveBuildPath(options, fetchSettings);
 
   switch (resolved.from) {
     case "flag":
@@ -1343,20 +1443,22 @@ async function handleNativeBuildServerDeploy({
   dashboardUrl,
   userId,
   gitMeta,
+  branch,
 }: {
-  apiClient: CliApiClient;
+  apiClient: NativeBuildClient;
   config: Awaited<ReturnType<typeof loadConfig>>;
   dashboardUrl: string;
   options: DeployCommandOptions;
   userId?: string;
   gitMeta?: GitMeta;
+  branch?: string;
 }) {
   const tmpDir = join(config.workingDir, ".trigger", "tmp");
   await mkdir(tmpDir, { recursive: true });
 
   const archivePath = join(tmpDir, `deploy-${Date.now()}.tar.gz`);
 
-  const $deploymentSpinner = spinner();
+  const $deploymentSpinner = spinner({ plain: options.plain });
   $deploymentSpinner.start("Preparing deployment files");
 
   await createContextArchive(config.workspaceDir, archivePath);
@@ -1454,13 +1556,17 @@ async function handleNativeBuildServerDeploy({
 
   const deployment = initializeDeploymentResult.data;
 
-  const rawDeploymentLink = `${dashboardUrl}/projects/v3/${config.project}/deployments/${deployment.shortCode}`;
-  const rawTestLink = `${dashboardUrl}/projects/v3/${config.project}/test?environment=${
-    options.env === "prod" ? "prod" : "stg"
-  }`;
+  const { rawDeploymentLink, rawTestLink } = buildDeploymentLinks({
+    dashboardUrl,
+    projectRef: config.project,
+    env: options.env,
+    branch,
+    shortCode: deployment.shortCode,
+  });
 
   if (deployment.outcome === "existing") {
     $deploymentSpinner.stop(`Version ${deployment.version} was already deployed`);
+    warnAboutCliVersionPolicy(artifactResult.data.cliVersionPolicy);
 
     setDeploymentGithubActionsOutput({
       version: deployment.version,
@@ -1485,6 +1591,7 @@ async function handleNativeBuildServerDeploy({
     ? cliLink(chalk.bold(rawDeploymentLink), rawDeploymentLink)
     : chalk.bold(rawDeploymentLink);
   $deploymentSpinner.stop("Deployment initialized");
+  warnAboutCliVersionPolicy(artifactResult.data.cliVersionPolicy);
   log.info(`View deployment: ${exposedDeploymentLink}`);
 
   warnAboutCanceledDeployments(deployment.canceledDeployments, options.externalId);
@@ -1509,7 +1616,7 @@ async function handleNativeBuildServerDeploy({
 
     outro(`Version ${deployment.version} is being deployed`);
 
-    return process.exit(0);
+    return exitAfterTracking(0);
   }
 
   await followBuildServerDeployment({
@@ -1671,7 +1778,7 @@ async function handleLocalBundleDeploy({
     );
   }
 
-  const $deploymentSpinner = spinner();
+  const $deploymentSpinner = spinner({ plain: options.plain });
   $deploymentSpinner.start("Preparing deployment files");
 
   await createBundleArchive(bundleOutputPath, archivePath);
@@ -1787,10 +1894,13 @@ async function handleLocalBundleDeploy({
 
   const deployment = initializeDeploymentResult.data;
 
-  const rawDeploymentLink = `${dashboardUrl}/projects/v3/${config.project}/deployments/${deployment.shortCode}`;
-  const rawTestLink = `${dashboardUrl}/projects/v3/${config.project}/test?environment=${
-    options.env === "prod" ? "prod" : "stg"
-  }`;
+  const { rawDeploymentLink, rawTestLink } = buildDeploymentLinks({
+    dashboardUrl,
+    projectRef: config.project,
+    env: options.env,
+    branch,
+    shortCode: deployment.shortCode,
+  });
 
   if (deployment.outcome === "existing") {
     $deploymentSpinner.stop(`Version ${deployment.version} was already deployed`);
@@ -1842,7 +1952,7 @@ async function handleLocalBundleDeploy({
 
     outro(`Version ${deployment.version} is being deployed`);
 
-    return process.exit(0);
+    return exitAfterTracking(0);
   }
 
   await followBuildServerDeployment({
@@ -1889,6 +1999,7 @@ async function buildAndFinalizeFromBundle({
     dashboardUrl,
     projectRef,
     env: options.env,
+    branch,
     shortCode: deployment.shortCode,
   });
 
@@ -1936,6 +2047,7 @@ async function buildAndFinalizeFromBundle({
     authAccessToken,
     compilationPath,
     buildEnvVars,
+    buildsMachineImages: isLocalBuild && deployment.supportsMachineImages,
     compression: options.compression,
     cacheCompression: options.cacheCompression,
     compressionLevel: options.compressionLevel,
@@ -2055,6 +2167,7 @@ async function buildAndFinalizeFromBundle({
     deployment.id,
     {
       imageDigest: buildResult.digest,
+      machineImageDigests: buildResult.machineDigests,
       skipPromotion: options.skipPromotion,
       skipPushToRegistry: skipServerSideRegistryPush,
     },
@@ -2223,6 +2336,15 @@ async function handleFromBundleDeploy({
     throw new Error("Failed to get project client");
   }
 
+  warnAboutCliVersionPolicy(
+    await readCliVersionPolicy(
+      deploySettingsReader(projectClient.client, projectRef, options.env),
+      {
+        attachedToDeployment: Boolean(existingDeploymentId),
+      }
+    )
+  );
+
   // In attach mode the build-arg values are stored encrypted on the deployment
   let buildEnvVars: Record<string, string> | undefined;
 
@@ -2261,9 +2383,21 @@ async function handleFromBundleDeploy({
       isLocalBuild: true,
       isNativeBuild: false,
       triggeredVia: getTriggeredVia(),
+      supportsInstanceBaseImages: true,
     },
     existingDeploymentId
   );
+
+  if (deployment.baseImages) {
+    const message =
+      "This instance requires custom deploy base images, which --from-bundle deploys cannot apply. Deploy without --from-bundle.";
+
+    await projectClient.client.failDeployment(deployment.id, {
+      error: { name: "BuildError", message },
+    });
+
+    throw new Error(message);
+  }
 
   // Fail fast if we know local builds will fail
   const buildxResult = await x("docker", ["buildx", "version"]);
@@ -2291,7 +2425,7 @@ async function handleFromBundleDeploy({
 }
 
 function buildLogsEnv(options: DeployCommandOptions) {
-  return { plain: options.plain, ci: isCI, tty: Boolean(process.stdout.isTTY), windows: isWindows };
+  return { ...outputEnv(options.plain), windows: isWindows };
 }
 
 function showFullBuildLogs(options: DeployCommandOptions) {
@@ -2435,7 +2569,7 @@ async function followBuildServerDeployment({
             : ""
         }`
       );
-      return process.exit(0);
+      return exitAfterTracking(0);
     }
     case "failed": {
       renderer.finish("Deployment failed", "failure");
@@ -2513,7 +2647,7 @@ async function followBuildServerDeployment({
             : ""
         }`
       );
-      return process.exit(0);
+      return exitAfterTracking(0);
     }
   }
 }

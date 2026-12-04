@@ -150,6 +150,38 @@ export async function POST(req: Request) {
 }
 ```
 
+<Note>
+  The stream a send returns carries exactly that send's reply, streamed live, and `onTurnComplete`
+  fires once when it ends. Replies to other messages (another client's message just before yours, an
+  earlier send from the same instance, or messages a replacement run answers first) are not in it.
+  A message that [pending-message steering](/ai-chat/pending-messages) folds into a running turn gets
+  the rest of that turn. That needs an agent deployed on a recent SDK version.
+
+  Persist and restore `lastEventId` when you continue an existing chat: without it, `AgentChat` reads
+  the chat's retained output once to find where to start, which costs one extra request per send.
+
+  With an older agent, a reply streams live only when `AgentChat` can tell it is yours: on a send that
+  follows one of this instance's own completed sends, or on the first send of a chat this instance
+  just created, with nothing unanswered ahead of it. A `lastEventId` you restore from storage doesn't
+  show that on its own, because a replacement run may have answered other messages after it. In
+  every other case the reply arrives all at once when the turn completes, rather than as it is
+  written, and so does a second send made while an earlier send from the same instance is still
+  unread. If the run ends mid-turn while a reply is held back, you receive the part that was
+  written, then the error. With an older agent, a custom `fetch` override takes this held path too
+  (an agent on a recent version streams live through it).
+
+  `reconnect()` from a new process with no saved `lastEventId` can still start at an earlier turn
+  that is still retained on the stream.
+
+  If the server, or a proxy in front of it, can't serve that read of the retained output, the stream
+  starts from the beginning of it and `AgentChat` logs one warning per instance. An agent on a recent
+  version still streams only its own reply live; with an older agent the reply is held until the turn
+  completes.
+
+  If the `abortSignal` you pass to a send is aborted before its stream has started, `AgentChat` still
+  asks the agent to stop, so a turn nobody is reading isn't run.
+</Note>
+
 <Info>
   The Session row is the run manager — a chat that was active yesterday
   resumes against the same chatId today, even if the original run has
@@ -161,21 +193,25 @@ export async function POST(req: Request) {
 
 ## Sub-agent tool pattern
 
-`AgentChat` can be used inside an AI SDK tool to delegate work to a durable sub-agent. The sub-agent's response streams as preliminary tool results:
+`AgentChat` can be used inside an AI SDK tool to delegate work to a durable sub-agent. `chat.forwardSubAgent` streams the sub-agent's reply to the frontend inside the tool call and resolves with its final message:
 
 ```ts
 import { tool } from "ai";
+import { chat } from "@trigger.dev/sdk/ai";
 import { AgentChat } from "@trigger.dev/sdk/chat";
 import { z } from "zod";
 
 const researchTool = tool({
   description: "Delegate research to a specialist agent.",
   inputSchema: z.object({ topic: z.string() }),
-  execute: async function* ({ topic }, { abortSignal }) {
-    const chat = new AgentChat({ agent: "research-agent" });
-    const stream = await chat.sendMessage(topic, { abortSignal });
-    yield* stream.messages();
-    await chat.close();
+  execute: async ({ topic }, { toolCallId, abortSignal }) => {
+    const researcher = new AgentChat({ agent: "research-agent" });
+    try {
+      const stream = await researcher.sendMessage(topic, { abortSignal });
+      return await chat.forwardSubAgent(stream, { toolCallId });
+    } finally {
+      await researcher.close();
+    }
   },
   toModelOutput: ({ output: message }) => {
     const lastText = message?.parts?.findLast(
@@ -254,6 +290,6 @@ const stream = await chat.reconnect();
 |---|---|---|
 | `text()` | `Promise<string>` | Consume stream, return accumulated text |
 | `result()` | `Promise<ChatStreamResult>` | Consume stream, return `{ text, toolCalls, toolResults }` |
-| `messages()` | `AsyncGenerator<UIMessage>` | Yield accumulated UIMessage snapshots (sub-agent pattern) |
+| `messages()` | `AsyncGenerator<UIMessage>` | Yield the accumulated UIMessage after each chunk. For sub-agents, pass the stream to `chat.forwardSubAgent` instead |
 | `[Symbol.asyncIterator]` | `UIMessageChunk` | Iterate over typed stream chunks |
 | `.stream` | `ReadableStream<UIMessageChunk>` | Raw stream for AI SDK utilities |

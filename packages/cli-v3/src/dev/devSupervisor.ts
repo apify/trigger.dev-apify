@@ -32,7 +32,7 @@ import type { CliApiClient } from "../apiClient.js";
 import { copySkillFolders } from "../build/bundleSkills.js";
 import type { DevCommandOptions } from "../commands/dev.js";
 import { DevRunController } from "../entryPoints/dev-run-controller.js";
-import { cliLink, prettyError } from "../utilities/cliOutput.js";
+import { cliLink, prettyError, prettyWarning } from "../utilities/cliOutput.js";
 import { devBranchPathSegment } from "../utilities/devBranch.js";
 import { eventBus } from "../utilities/eventBus.js";
 import { resolveDevEnvVars } from "../utilities/localEnvVars.js";
@@ -251,6 +251,7 @@ class DevSupervisor implements WorkerRuntime {
           WATCHDOG_PARENT_PID: process.pid.toString(),
           WATCHDOG_API_URL: this.config?.engineUrl ?? this.options.client.apiURL,
           WATCHDOG_API_KEY: this.options.client.accessToken ?? "",
+          WATCHDOG_BRANCH: this.options.client.branch ?? "",
           WATCHDOG_ACTIVE_RUNS: this.activeRunsPath,
           WATCHDOG_PID_FILE: this.watchdogPidPath,
           WATCHDOG_TMP_DIR: getTmpRoot(this.options.config.workingDir, this.options.branch),
@@ -382,6 +383,16 @@ class DevSupervisor implements WorkerRuntime {
       );
       stop();
       return;
+    }
+
+    // Non-blocking nudge: a chat.event that no agent lists routes nothing. Common (and fine)
+    // mid-development while you wire up the chat.agent, so warn rather than fail.
+    const unclaimedSessionWebhooks = backgroundWorker.manifest.unclaimedSessionWebhooks ?? [];
+    if (unclaimedSessionWebhooks.length > 0) {
+      prettyWarning(
+        `Unclaimed chat.event: ${unclaimedSessionWebhooks.join(", ")}`,
+        "Not listed on any agent's `events: [...]`, so deliveries won't be routed anywhere. Add each to a chat.agent once you wire it up."
+      );
     }
 
     const sourceFiles = resolveSourceFiles(manifest.sources, backgroundWorker.manifest.tasks);
@@ -713,6 +724,7 @@ class DevSupervisor implements WorkerRuntime {
       transports: ["websocket"],
       extraHeaders: {
         Authorization: `Bearer ${this.options.client.accessToken}`,
+        ...this.options.client.getBranchHeader(),
       },
     });
 

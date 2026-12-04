@@ -2,6 +2,7 @@ import { z } from "zod/v4";
 import { discriminatedUnion } from "../utils/zod.js";
 import { DeserializedJsonSchema } from "../../schemas/json.js";
 import { EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH } from "../externalDeploymentId.js";
+import { CONCURRENCY_LIMIT_NAME_PATTERN } from "../isomorphic/queueName.js";
 import {
   FlushedRunMetadata,
   GitMeta,
@@ -14,6 +15,7 @@ import { DequeuedMessage, MachineResources } from "./runEngine.js";
 import { QueueTypeName } from "./queues.js";
 import { ScheduleWindow } from "./schemas.js";
 import { BuildRuntime } from "./build.js";
+import { MachineImageDigests, NamedMachines } from "./machines.js";
 
 export const RunEngineVersion = z.union([z.literal("V1"), z.literal("V2")]);
 
@@ -298,32 +300,84 @@ export type IdempotencyKeyOptionsSchema = z.infer<typeof IdempotencyKeyOptionsSc
 const ConcurrencyKeySchema = z.union([z.string(), z.number()]).transform((value) => String(value));
 
 /**
+ * A key per limit: `default` is the run's own `concurrencyKey`, and every other entry
+ * names a limit and gives that limit its own key for this run. A server that does not
+ * know this form rejects it rather than keying those limits by `default`.
+ */
+const ConcurrencyKeyMapSchema = z
+  /** The record parse drops an own `__proto__` entry, which would key that limit by `default`. */
+  .custom<Record<string, unknown>>((keys) => !Object.hasOwn(keys ?? {}, "__proto__"), {
+    message: "concurrencyKey entries can't be named `__proto__`",
+  })
+  .pipe(z.record(z.string(), ConcurrencyKeySchema))
+  .superRefine((keys, ctx) => {
+    if (!keys.default) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "concurrencyKey needs a `default` key: runs are queued and scheduled fairly per default key, and limits without their own entry use it",
+      });
+    }
+    for (const [name, key] of Object.entries(keys)) {
+      if (name === "default") {
+        continue;
+      }
+      if (!CONCURRENCY_LIMIT_NAME_PATTERN.test(name)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [name],
+          message:
+            "concurrencyKey entries other than `default` are concurrency limit names: 1-122 characters using only letters, numbers, underscores and hyphens",
+        });
+      }
+      if (key.length < 1 || key.length > 128) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [name],
+          message: "A concurrency limit's key must be 1-128 characters",
+        });
+      }
+    }
+  });
+
+const TriggerConcurrencyKeySchema = z.union([ConcurrencyKeySchema, ConcurrencyKeyMapSchema]);
+
+/**
  * Trigger-time named concurrency limits. The charset rule matches what the queue
  * concern enforces, so a bad name is a uniform up-front 400 on every path instead
  * of a late validation error after the request (or earlier batch items) succeeded.
  */
 const TriggerConcurrencyLimitsSchema = z
   .string()
-  .regex(/^[a-zA-Z0-9_-]{1,122}$/, {
+  .regex(CONCURRENCY_LIMIT_NAME_PATTERN, {
     message:
       "Concurrency limit names are 1-122 characters using only letters, numbers, underscores and hyphens",
   })
   .array()
   .max(2);
 
-const ExternalDeploymentId = z.preprocess((value) => {
-  // `null` is the opt-out sentinel callers write; treat it as absent, not a validation error.
-  if (value === null) {
-    return undefined;
-  }
+const ExternalDeploymentId = z.preprocess(
+  (value) => {
+    // `null` is the opt-out sentinel callers write; treat it as absent, not a validation error.
+    if (value === null) {
+      return undefined;
+    }
 
-  if (typeof value !== "string") {
-    return value;
-  }
+    if (typeof value !== "string") {
+      return value;
+    }
 
-  const trimmed = value.trim();
-  return trimmed === "" ? undefined : trimmed;
-}, z.string().max(EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH, `externalId must be at most ${EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH} characters`).optional()) as unknown as z.ZodOptional<z.ZodString>;
+    const trimmed = value.trim();
+    return trimmed === "" ? undefined : trimmed;
+  },
+  z
+    .string()
+    .max(
+      EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH,
+      `externalId must be at most ${EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH} characters`
+    )
+    .optional()
+) as unknown as z.ZodOptional<z.ZodString>;
 
 export const TriggerTaskRequestBody = z
   .object({
@@ -382,7 +436,7 @@ export const TriggerTaskRequestBody = z
           .max(3)
           .optional(),
         concurrency: TriggerConcurrencyLimitsSchema.optional(),
-        concurrencyKey: ConcurrencyKeySchema.optional(),
+        concurrencyKey: TriggerConcurrencyKeySchema.optional(),
         delay: z.string().or(z.coerce.date()).optional(),
         idempotencyKey: z
           .string()
@@ -439,6 +493,41 @@ export const TriggerTaskRequestBody = z
 
 export type TriggerTaskRequestBody = z.infer<typeof TriggerTaskRequestBody>;
 
+/**
+ * Items for one buffered task: each joins the open window for its `(bufferKey, region)`. The
+ * server answers 202 with no body once every item is stored. Options are passthrough so the
+ * server can name an option buffered items don't support instead of dropping it.
+ */
+export const BufferRequestBody = z.object({
+  items: z
+    .array(
+      z.object({
+        payload: z.any(),
+        options: z
+          .object({
+            /** A media type: stored with every item, outside the byte caps. */
+            payloadType: z.string().max(128).optional(),
+            /** Items with different keys never share a window. */
+            bufferKey: z.string().min(1).max(128).optional(),
+            /** The SDK's id for this item, the same on every retry of one call. */
+            requestId: z.string().max(128).optional(),
+            idempotencyKey: z.string().max(2048).optional(),
+            idempotencyKeyTTL: z.string().optional(),
+            tags: RunTags.optional(),
+            /** Items for different regions never share a window. Empty means the project default. */
+            region: z.string().max(64).optional(),
+          })
+          .passthrough()
+          .optional(),
+      })
+    )
+    .min(1)
+    // The route answers with this message, so it says what to do; the SDK splits for you.
+    .max(1000, "A buffer request takes up to 1000 items. Split the items over several requests."),
+});
+
+export type BufferRequestBody = z.infer<typeof BufferRequestBody>;
+
 export const TriggerTaskResponse = z.object({
   id: z.string(),
   isCached: z.boolean().optional(),
@@ -459,7 +548,7 @@ export const BatchTriggerTaskItem = z.object({
   context: z.any().optional(),
   options: z
     .object({
-      concurrencyKey: ConcurrencyKeySchema.optional(),
+      concurrencyKey: TriggerConcurrencyKeySchema.optional(),
       delay: z.string().or(z.coerce.date()).optional(),
       idempotencyKey: z
         .string()
@@ -726,6 +815,8 @@ export type StartDeploymentIndexingResponseBody = z.infer<
 export const FinalizeDeploymentRequestBody = z.object({
   skipPromotion: z.boolean().optional(),
   imageDigest: z.string().optional(),
+  /** Each named machine's image digest, by machine id. */
+  machineImageDigests: MachineImageDigests.optional(),
   skipPushToRegistry: z.boolean().optional(),
 });
 
@@ -739,6 +830,21 @@ export const BuildServerMetadata = z.object({
   configFilePath: z.string().optional(),
   skipEnqueue: z.boolean().optional(),
   fromBundle: z.boolean().optional(),
+  // Short code of the deployment this one was redeployed from.
+  redeployOf: z.string().optional(),
+  trustedDeploy: z
+    .object({
+      grantId: z.string(),
+      issuer: z.string(),
+      subject: z.string(),
+      repository: z.string(),
+      repositoryId: z.string(),
+      repositoryOwnerId: z.string(),
+      runId: z.string(),
+      runAttempt: z.string(),
+      workflowRef: z.string(),
+    })
+    .optional(),
 });
 
 export type BuildServerMetadata = z.infer<typeof BuildServerMetadata>;
@@ -838,6 +944,15 @@ export const CreateArtifactResponseBody = z.object({
 
 export type CreateArtifactResponseBody = z.infer<typeof CreateArtifactResponseBody>;
 
+export const DeployBaseImageRef = z.string().regex(/^[^\s@]+@sha256:[a-f0-9]{64}$/);
+
+export const DeployBaseImages = z.object({
+  base: DeployBaseImageRef.optional(),
+  buildBase: DeployBaseImageRef.optional(),
+});
+
+export type DeployBaseImages = z.infer<typeof DeployBaseImages>;
+
 export const InitializeDeploymentResponseBody = z.object({
   id: z.string(),
   contentHash: z.string(),
@@ -849,6 +964,9 @@ export const InitializeDeploymentResponseBody = z.object({
   outcome: z.enum(["created", "existing"]).optional(),
   isPromoted: z.boolean().optional(),
   externalBuildData: ExternalBuildData.optional().nullable(),
+  baseImages: DeployBaseImages.optional(),
+  /** The server stores and runs images of machines from `machine()`. */
+  supportsMachineImages: z.boolean().optional(),
   canceledDeployments: z.array(z.object({ version: z.string(), shortCode: z.string() })).optional(),
   eventStream: z
     .object({
@@ -877,6 +995,7 @@ const InitializeDeploymentRequestBodyBase = z.object({
   buildId: z.string().optional(),
   externalId: ExternalDeploymentId,
   force: z.boolean().optional(),
+  supportsInstanceBaseImages: z.boolean().optional(),
 });
 type BaseOutput = z.output<typeof InitializeDeploymentRequestBodyBase>;
 
@@ -944,8 +1063,17 @@ export const DeployBuildPath = z.enum(["depot", "native", "native_local_bundle"]
 
 export type DeployBuildPath = z.infer<typeof DeployBuildPath>;
 
+export const CliVersionPolicy = z.object({
+  minimum: z.string(),
+  enforced_from: z.string().datetime({ offset: true }),
+});
+
+export type CliVersionPolicy = z.infer<typeof CliVersionPolicy>;
+
 export const GetDeploySettingsResponseBody = z.object({
   build_path: DeployBuildPath,
+  // A malformed policy must never cost a client its build path.
+  cli_version_policy: CliVersionPolicy.optional().catch(undefined),
 });
 
 export type GetDeploySettingsResponseBody = z.infer<typeof GetDeploySettingsResponseBody>;
@@ -1026,7 +1154,11 @@ export const GetDeploymentResponseBody = z.object({
    * attach-to-existing-deployment path (`cli-v3/src/commands/deploy.ts:1156`).
    */
   externalId: z.string().optional(),
+  createdAt: z.string().optional(),
   externalBuildData: ExternalBuildData.optional().nullable(),
+  baseImages: DeployBaseImages.optional(),
+  /** The server stores and runs images of machines from `machine()`. */
+  supportsMachineImages: z.boolean().optional(),
   errorData: DeploymentErrorData.nullish(),
   canceledReason: z.string().nullish(),
   worker: z
@@ -1041,6 +1173,8 @@ export const GetDeploymentResponseBody = z.object({
           exportName: z.string().optional(),
         })
       ),
+      /** The machines the worker's tasks use, which the CLI builds images for. */
+      machines: NamedMachines.optional(),
     })
     .optional(),
   integrationDeployments: z
@@ -1192,6 +1326,44 @@ export const DevDisconnectResponseBody = z.object({
 export type DevDisconnectResponseBody = z.infer<typeof DevDisconnectResponseBody>;
 
 export type CreateUploadPayloadUrlResponseBody = z.infer<typeof CreateUploadPayloadUrlResponseBody>;
+
+export const ReplayRunRequestBody = z
+  .strictObject({
+    payload: z.unknown().optional(),
+    /**
+     * How `payload` is encoded. `application/super+json` means `payload` is a SuperJSON
+     * string, which keeps types like `Date` and `BigInt`. Defaults to plain JSON.
+     */
+    payloadType: z.enum(["application/json", "application/super+json"]).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    tags: RunTags.optional(),
+    queue: z.string().optional(),
+    concurrencyKey: ConcurrencyKeySchema.optional(),
+    machine: MachinePresetName.optional(),
+    version: z.string().optional(),
+    region: z.string().optional(),
+    delay: z.string().or(z.coerce.date()).optional(),
+    ttl: z.string().or(z.number().nonnegative().int()).optional(),
+    idempotencyKey: z
+      .string()
+      .max(2048, "idempotencyKey must be 2048 characters or less")
+      .optional(),
+    idempotencyKeyTTL: z.string().optional(),
+    maxAttempts: z.number().int().min(1).optional(),
+    maxDuration: z.number().nonnegative().optional(),
+    priority: z.number().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.payloadType === "application/super+json" && typeof value.payload !== "string") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "payload must be a SuperJSON string when payloadType is application/super+json",
+        path: ["payload"],
+      });
+    }
+  });
+
+export type ReplayRunRequestBody = z.input<typeof ReplayRunRequestBody>;
 
 export const ReplayRunResponse = z.object({
   id: z.string(),
@@ -1487,8 +1659,26 @@ const RetrieveRunCommandFields = {
 
 export const RelatedRunDetails = z.object(RetrieveRunCommandFields);
 
+/** A buffered task's window run: how many items it holds, and when and why its window closed. */
+export const RunBufferDetails = z.object({
+  /** The `bufferKey` its items were triggered with, if any. */
+  bufferKey: z.string().optional(),
+  itemCount: z.number(),
+  /**
+   * "count" (reached maxItems), "time" (maxDelay after the first item), "size" (byte cap), or
+   * "direct" (triggered with `tasks.trigger`, not buffered: one item, closed at once).
+   */
+  closeReason: z.enum(["count", "time", "size", "direct"]),
+  firstItemAt: z.coerce.date(),
+  closedAt: z.coerce.date(),
+});
+
+export type RunBufferDetails = z.infer<typeof RunBufferDetails>;
+
 export const RetrieveRunResponse = z.object({
   ...RetrieveRunCommandFields,
+  /** Set when the run is a buffered task's window. Its payload is the array of items. */
+  buffer: RunBufferDetails.optional(),
   payload: z.any().optional(),
   payloadPresignedUrl: z.string().optional(),
   output: z.any().optional(),
@@ -1518,6 +1708,23 @@ export const ListRunResponse = z.object({
     next: z.string().optional(),
     previous: z.string().optional(),
   }),
+  /**
+   * The filters the list was run with, including defaults the request didn't set. With no
+   * `filter[createdAt]` period, from or to, runs created in the last 7 days are listed and
+   * `createdAt.isDefault` is true.
+   */
+  appliedFilters: z
+    .object({
+      createdAt: z
+        .object({
+          period: z.string().optional(),
+          from: z.coerce.date().optional(),
+          to: z.coerce.date().optional(),
+          isDefault: z.boolean(),
+        })
+        .optional(),
+    })
+    .optional(),
 });
 
 export type ListRunResponse = z.infer<typeof ListRunResponse>;
@@ -1666,6 +1873,18 @@ export const ImportEnvironmentVariablesRequestBody = z.object({
 export type ImportEnvironmentVariablesRequestBody = z.infer<
   typeof ImportEnvironmentVariablesRequestBody
 >;
+
+/**
+ * Creates or updates a Secret Proxy value, or moves an existing value into Secret Proxy.
+ * A policy field left out keeps the value's current setting, or the default for a new one.
+ */
+export const SetSecretProxyVariableRequestBody = z.object({
+  value: z.string().min(1).optional(),
+  allowedHosts: z.array(z.string()).optional(),
+  allowedHeaders: z.array(z.string()).optional(),
+});
+
+export type SetSecretProxyVariableRequestBody = z.infer<typeof SetSecretProxyVariableRequestBody>;
 
 export const EnvironmentVariableResponseBody = z.object({
   success: z.boolean(),
@@ -1891,6 +2110,7 @@ export type CreateInputStreamWaitpointRequestBody = z.infer<
 export const CreateInputStreamWaitpointResponseBody = z.object({
   waitpointId: z.string(),
   isCached: z.boolean(),
+  isBlocked: z.boolean().optional(),
 });
 export type CreateInputStreamWaitpointResponseBody = z.infer<
   typeof CreateInputStreamWaitpointResponseBody
@@ -1929,6 +2149,7 @@ export type CreateSessionStreamWaitpointRequestBody = z.infer<
 export const CreateSessionStreamWaitpointResponseBody = z.object({
   waitpointId: z.string(),
   isCached: z.boolean(),
+  isBlocked: z.boolean().optional(),
 });
 export type CreateSessionStreamWaitpointResponseBody = z.infer<
   typeof CreateSessionStreamWaitpointResponseBody
@@ -1987,8 +2208,9 @@ export const SessionTriggerConfig = z.object({
    * The charset rule is enforced here so a bad name is rejected before the session row
    * persists, instead of surfacing from the trigger after the session already exists. */
   concurrency: TriggerConcurrencyLimitsSchema.optional(),
-  /** Scopes every run to its own pool under each `perKey` bound it holds. Never defaulted — a session without one shares the keyless pool. */
-  concurrencyKey: ConcurrencyKeySchema.optional(),
+  /** Scopes every run to its own pool under each `perKey` bound it holds, or one key per limit
+   * in the object form. Never defaulted: a session without one shares the keyless pool. */
+  concurrencyKey: TriggerConcurrencyKeySchema.optional(),
   tags: z.array(z.string().max(128)).max(10).optional(),
   maxAttempts: z.number().int().positive().max(10).optional(),
   /** Per-run wall-clock cap (seconds). Forwarded to `TaskRunOptions.maxDuration`. */
@@ -2095,6 +2317,17 @@ export type RetrieveSessionResponseBody = z.infer<typeof RetrieveSessionResponse
  * server triggers a new run, atomically swaps `currentRunId`, and the
  * caller exits.
  */
+/**
+ * A reply handed over mid-turn: the steps the run handing over had finished, the reply's message
+ * id, and the skew protection threshold that asked for the move (absent for `chat.requestUpgrade()`).
+ */
+export const SessionRunHandover = z.object({
+  afterSteps: z.number().int().nonnegative(),
+  messageId: z.string().max(256).optional(),
+  thresholdVersion: z.string().max(64).optional(),
+});
+export type SessionRunHandover = z.infer<typeof SessionRunHandover>;
+
 export const EndAndContinueSessionRequestBody = z.object({
   /** The friendlyId of the run requesting the handoff. */
   callingRunId: z.string(),
@@ -2105,6 +2338,8 @@ export const EndAndContinueSessionRequestBody = z.object({
    * `"upgrade"`. `lockToVersion` is never cleared.
    */
   externalDeploymentId: ExternalDeploymentId,
+  /** Set when the calling run stopped partway through a reply and the new run continues it. */
+  handover: SessionRunHandover.optional(),
 });
 export type EndAndContinueSessionRequestBody = z.infer<typeof EndAndContinueSessionRequestBody>;
 
@@ -2416,6 +2651,43 @@ export const RetrieveRunTraceResponseBody = z.object({
 });
 
 export type RetrieveRunTraceResponseBody = z.infer<typeof RetrieveRunTraceResponseBody>;
+
+export const RetrieveRunTracePageSpan = z.object({
+  id: z.string(),
+  parentId: z.string().optional(),
+  runId: z.string(),
+  message: z.string(),
+  startTime: z.coerce.date(),
+  duration: z.number(),
+  isError: z.boolean(),
+  isPartial: z.boolean(),
+  isCancelled: z.boolean(),
+  level: z.string(),
+  attemptNumber: z.number().optional(),
+});
+
+export type RetrieveRunTracePageSpan = z.infer<typeof RetrieveRunTracePageSpan>;
+
+export const RetrieveRunTraceAttemptFailure = z.object({
+  spanId: z.string(),
+  attemptNumber: z.number(),
+  runId: z.string(),
+});
+
+export type RetrieveRunTraceAttemptFailure = z.infer<typeof RetrieveRunTraceAttemptFailure>;
+
+export const RetrieveRunTracePageResponseBody = z.object({
+  data: z.array(RetrieveRunTracePageSpan),
+  attemptFailures: z.array(RetrieveRunTraceAttemptFailure),
+  pagination: z.object({
+    next: z.string().optional(),
+    // Some spans or records were left out: paging stopped early (e.g. an emergency cap)
+    // or a span had more records than one read allows.
+    truncated: z.boolean().optional(),
+  }),
+});
+
+export type RetrieveRunTracePageResponseBody = z.infer<typeof RetrieveRunTracePageResponseBody>;
 
 export const RetrieveSpanDetailResponseBody = z.object({
   spanId: z.string(),

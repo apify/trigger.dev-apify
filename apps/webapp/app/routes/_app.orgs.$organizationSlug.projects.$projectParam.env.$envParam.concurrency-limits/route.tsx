@@ -1,5 +1,5 @@
 import { getFormProps, getInputProps, useForm } from "@conform-to/react";
-import { parseWithZod } from "@conform-to/zod/v4";
+import { parseWithZod } from "~/utils/conform";
 import {
   ArrowDownIcon,
   EnvelopeIcon,
@@ -327,6 +327,11 @@ export default function Page() {
         <MainHorizontallyCenteredContainer>
           {canAddConcurrency ? (
             <Upgradable
+              // Remount on project switch so the allocation form doesn't keep the previous project's state
+              key={environments
+                .map((e) => e.id)
+                .sort()
+                .join(",")}
               canAddConcurrency={canAddConcurrency}
               extraConcurrency={extraConcurrency}
               extraAllocatedConcurrency={extraAllocatedConcurrency}
@@ -756,7 +761,8 @@ function PurchaseConcurrencyModal({
               You can purchase bundles of {concurrencyPricing.stepSize} concurrency for{" "}
               {formatCurrency(concurrencyPricing.centsPerStep / 100, false)}/month. Or you can
               remove any extra concurrency after you have unallocated it from your environments
-              first.
+              first. Removing concurrency will take effect at the start of the next billing cycle
+              (1st of the month).
             </Paragraph>
             <Fieldset>
               <InputGroup fullWidth>

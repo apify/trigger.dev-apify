@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type {
   ApiAuthenticationResultSuccess,
+  AuthenticatedEnvironment,
   UserActorAuthenticatedActor,
 } from "../apiAuth.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/server-runtime";
@@ -10,9 +11,12 @@ import { apiCors } from "~/utils/apiCors";
 import { logger } from "../logger.server";
 import { rbac } from "../rbac.server";
 import { authenticateBearerWithTelemetry } from "~/services/authTelemetry.server";
+import { notePersonalAccessTokenAuthentication } from "~/services/auditLogs/auditContext.server";
 import type { RbacAbility, RbacResource } from "@trigger.dev/rbac";
+import type { RbacSubject } from "@trigger.dev/plugins";
 import { isUserActorToken } from "@trigger.dev/rbac";
 import {
+  personalAccessTokenAuthFailureBody,
   resolveAndRecheckUserActorClaims,
   updateLastAccessedAtIfStale,
 } from "../personalAccessToken.server";
@@ -21,13 +25,23 @@ import { safeJsonParse } from "~/utils/json";
 import { sanitizeHttpUrl } from "~/utils/sanitizeHttpUrl";
 import type { AuthenticatedWorkerInstance } from "~/v3/services/worker/workerGroupTokenService.server";
 import { WorkerGroupTokenService } from "~/v3/services/worker/workerGroupTokenService.server";
+import {
+  applyWorkerActionTokenGate,
+  type WorkerActionTokenStartVersion,
+} from "~/v3/services/worker/workerActionToken.server";
+import type { WorkerActionTokenRouteAction } from "~/v3/services/worker/workerActionTokenVerifier.server";
 import type { API_VERSIONS } from "~/api/versions";
 import { getApiVersion } from "~/api/versions";
 import { WORKER_HEADERS } from "@trigger.dev/core/v3/runEngineWorker";
 import { ServiceValidationError } from "~/v3/services/common.server";
 import { EngineServiceValidationError } from "@internal/run-engine";
+import { bearerPublicJwtActor } from "~/services/publicJwtActor.server";
+import { publicTokenSecret } from "~/services/publicTokenSubject.server";
 import { unroutableIdResponse } from "./unroutableId.server";
+import { keyedWaitpointBudgetResponse } from "./keyedWaitpointBudget.server";
 import { tenantContext, tenantContextFromAuthEnvironment } from "~/services/tenantContext.server";
+import { organizationContext, type OrganizationContext } from "@internal/run-store";
+import { withRequestFeature, type RequestFeatureName } from "~/services/requestFeature.server";
 
 // Client aborts and service-level validation errors aren't bugs — they're
 // expected at API boundaries. Log them at `warn` so they stay in stdout
@@ -113,6 +127,7 @@ async function authenticateRequestForApiBuilder(
       authentication: ApiAuthenticationResultSuccess;
       ability: RbacAbility;
       restrictedApiKey: boolean;
+      subject: RbacSubject;
     }
 > {
   const result = await authenticateBearerWithTelemetry(request, { allowJWT });
@@ -126,23 +141,31 @@ async function authenticateRequestForApiBuilder(
   // Plugins return the full AuthenticatedEnvironment shape directly — no
   // follow-up DB lookup. The fallback fetches via Prisma, the cloud plugin
   // via Drizzle; both produce the same slim contract type.
+  // Scoped credentials must fail closed on routes without an authorization check.
+  const restrictedApiKey =
+    (result.subject.type === "apiKey" && result.subject.restricted) ||
+    result.subject.type === "publicJWT" ||
+    result.subject.type === "runToken";
   const authentication: ApiAuthenticationResultSuccess = {
     ok: true,
     apiKey: result.environment.apiKey,
     type: result.subject.type === "publicJWT" ? "PUBLIC_JWT" : "PRIVATE",
+    environmentScoped: restrictedApiKey,
+    credentialKind: result.resolution.credentialKind,
     environment: result.environment,
     realtime: result.jwt?.realtime,
     oneTimeUse: result.jwt?.oneTimeUse,
     // Surface the delegation actor (PAT/UAT-exchanged JWT) so handlers can
     // attribute writes to the acting user.
-    actor: result.jwt?.act,
+    actor: bearerPublicJwtActor(publicTokenSecret(), result.environment.id, result.jwt),
   };
 
   return {
     ok: true,
     authentication,
     ability: result.ability,
-    restrictedApiKey: result.subject.type === "apiKey" && result.subject.restricted,
+    restrictedApiKey,
+    subject: result.subject,
   };
 }
 
@@ -247,6 +270,26 @@ function isEveryResource(value: unknown): value is EveryResourceAuth {
 
 type AuthResource = RbacResource | AnyResourceAuth | EveryResourceAuth;
 
+export function scopeAuthorizationError(action: string, resource: AuthResource): string {
+  const describe = (target: RbacResource) =>
+    `${action}:${target.type}${target.id === undefined ? "" : `:${target.id}`}`;
+  const list = (targets: readonly RbacResource[], separator: string) =>
+    [...new Set(targets.map(describe))].join(separator);
+  let required: string;
+  if (isEveryResource(resource)) {
+    required = list(resource.resources, " and ");
+    if (resource.orResources.length > 0) {
+      required = `(${required}) or ${list(resource.orResources, " or ")}`;
+    }
+  } else if (isAnyResource(resource)) {
+    required = list(resource.resources, " or ");
+  } else {
+    required = describe(resource);
+  }
+
+  return `Unauthorized. Missing permission: ${required || action}`;
+}
+
 export function checkAuth(ability: RbacAbility, action: string, resource: AuthResource): boolean {
   if (isEveryResource(resource)) {
     // A broad collection grant may be supplied as an alternative to all
@@ -294,9 +337,12 @@ type ApiKeyRouteBuilderOptions<
       | z.ZodFirstPartySchemaTypes
       | z.ZodDiscriminatedUnion<any, any>
       ? z.infer<TSearchParamsSchema>
-      : undefined
+      : undefined,
+    subject: RbacSubject
   ) => Promise<TResource | undefined>;
   shouldRetryNotFound?: boolean;
+  // Opt-in metrics label for the request and its ClickHouse queries.
+  feature?: RequestFeatureName;
   authorization?: {
     action: string;
     resource: (
@@ -340,6 +386,14 @@ type ApiKeyHandlerFunction<
   apiVersion: API_VERSIONS;
 }) => Promise<Response>;
 
+function organizationContextOf(environment: AuthenticatedEnvironment): OrganizationContext {
+  return {
+    organizationId: environment.organization.id,
+    environmentId: environment.id,
+    featureFlags: environment.organization.featureFlags,
+  };
+}
+
 export function createLoaderApiRoute<
   TParamsSchema extends AnyZodSchema | undefined = undefined,
   TSearchParamsSchema extends AnyZodSchema | undefined = undefined,
@@ -349,18 +403,20 @@ export function createLoaderApiRoute<
   options: ApiKeyRouteBuilderOptions<TParamsSchema, TSearchParamsSchema, THeadersSchema, TResource>,
   handler: ApiKeyHandlerFunction<TParamsSchema, TSearchParamsSchema, THeadersSchema, TResource>
 ) {
-  return async function loader({ request, params }: LoaderFunctionArgs) {
-    const {
-      params: paramsSchema,
-      searchParams: searchParamsSchema,
-      headers: headersSchema,
-      allowJWT = false,
-      corsStrategy = "none",
-      authorization,
-      findResource,
-      shouldRetryNotFound,
-    } = options;
+  // Read the options once, when the route is created.
+  const {
+    params: paramsSchema,
+    searchParams: searchParamsSchema,
+    headers: headersSchema,
+    allowJWT = false,
+    corsStrategy = "none",
+    authorization,
+    findResource,
+    shouldRetryNotFound,
+    feature,
+  } = options;
 
+  const loader = async function ({ request, params }: LoaderFunctionArgs) {
     if (corsStrategy !== "none" && request.method.toUpperCase() === "OPTIONS") {
       return apiCors(request, json({}));
     }
@@ -375,6 +431,7 @@ export function createLoaderApiRoute<
         );
       }
       const { authentication: authenticationResult, ability } = authResult;
+      const orgContext = organizationContextOf(authenticationResult.environment);
       const restrictedKeyRejection = await rejectRestrictedKeyWithoutAuthorization({
         request,
         restrictedApiKey: authResult.restrictedApiKey,
@@ -434,7 +491,9 @@ export function createLoaderApiRoute<
       }
 
       // Find the resource
-      const resource = await findResource(parsedParams, authenticationResult, parsedSearchParams);
+      const resource = await organizationContext.run(orgContext, () =>
+        findResource(parsedParams, authenticationResult, parsedSearchParams, authResult.subject)
+      );
 
       if (!resource) {
         return await wrapResponse(
@@ -461,7 +520,7 @@ export function createLoaderApiRoute<
             request,
             json(
               {
-                error: "Unauthorized",
+                error: scopeAuthorizationError(action, $authResource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -481,16 +540,18 @@ export function createLoaderApiRoute<
           authenticationResult.actor
         ),
         () =>
-          handler({
-            params: parsedParams,
-            searchParams: parsedSearchParams,
-            headers: parsedHeaders,
-            authentication: authenticationResult,
-            ability,
-            request,
-            resource,
-            apiVersion,
-          })
+          organizationContext.run(orgContext, () =>
+            handler({
+              params: parsedParams,
+              searchParams: parsedSearchParams,
+              headers: parsedHeaders,
+              authentication: authenticationResult,
+              ability,
+              request,
+              resource,
+              apiVersion,
+            })
+          )
       );
       return await wrapResponse(request, result, corsStrategy !== "none");
     } catch (error) {
@@ -522,6 +583,8 @@ export function createLoaderApiRoute<
       }
     }
   };
+
+  return (args: LoaderFunctionArgs) => withRequestFeature(feature, () => loader(args));
 }
 
 // `environmentId` is checked against a user-actor token's environment claim, so an env-scoped
@@ -617,18 +680,19 @@ export function createLoaderPATApiRoute<
   options: PATLoaderRouteBuilderOptions<TParamsSchema, TSearchParamsSchema, THeadersSchema>,
   handler: PATHandlerFunction<TParamsSchema, TSearchParamsSchema, THeadersSchema>
 ) {
-  return async function loader({ request, params }: LoaderFunctionArgs) {
-    const {
-      params: paramsSchema,
-      searchParams: searchParamsSchema,
-      headers: headersSchema,
-      corsStrategy = "none",
-      context: contextFn,
-      identityOnly,
-      organizationScoped,
-      authorization,
-    } = options;
+  // Read the options once, when the route is created.
+  const {
+    params: paramsSchema,
+    searchParams: searchParamsSchema,
+    headers: headersSchema,
+    corsStrategy = "none",
+    context: contextFn,
+    identityOnly,
+    organizationScoped,
+    authorization,
+  } = options;
 
+  return async function loader({ request, params }: LoaderFunctionArgs) {
     if (corsStrategy !== "none" && request.method.toUpperCase() === "OPTIONS") {
       return apiCors(request, json({}));
     }
@@ -731,6 +795,7 @@ export function createLoaderPATApiRoute<
         }
         await assertUserActorScope(claims, ctx, { identityOnly, organizationScoped });
         authenticationResult = { userId: uatAuth.userId, userActor: claims };
+        notePersonalAccessTokenAuthentication(request, authenticationResult);
         ability = uatAuth.ability;
       } else {
         // PAT: validate + compute the cap-and-floor ability in one query.
@@ -738,11 +803,15 @@ export function createLoaderPATApiRoute<
         if (!patAuth.ok) {
           return await wrapResponse(
             request,
-            json({ error: patAuth.error }, { status: patAuth.status }),
+            json(personalAccessTokenAuthFailureBody(patAuth), { status: patAuth.status }),
             corsStrategy !== "none"
           );
         }
         authenticationResult = { userId: patAuth.userId };
+        notePersonalAccessTokenAuthentication(request, {
+          userId: patAuth.userId,
+          tokenId: patAuth.tokenId,
+        });
         ability = patAuth.ability;
         // Throttled in the helper (no DB write when the cached value is fresh).
         await updateLastAccessedAtIfStale(patAuth.tokenId, patAuth.lastAccessedAt);
@@ -775,7 +844,7 @@ export function createLoaderPATApiRoute<
             request,
             json(
               {
-                error: "Unauthorized",
+                error: scopeAuthorizationError(authorization.action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -848,6 +917,7 @@ type PATActionRouteBuilderOptions<
   // A single verb, or a list for multi-method routes (e.g. ["PATCH", "DELETE"]).
   method?: PATActionMethod | PATActionMethod[];
   body?: TBodySchema;
+  maxContentLength?: number;
   // `identityOnly` waives the contextless refusal for reads that mutate nothing. An action
   // never qualifies, so it cannot be declared here.
   identityOnly?: never;
@@ -893,18 +963,20 @@ export function createActionPATApiRoute<
   >,
   handler: PATActionHandlerFunction<TParamsSchema, TSearchParamsSchema, THeadersSchema, TBodySchema>
 ) {
-  return async function action({ request, params }: ActionFunctionArgs) {
-    const {
-      params: paramsSchema,
-      searchParams: searchParamsSchema,
-      headers: headersSchema,
-      body: bodySchema,
-      corsStrategy = "none",
-      context: contextFn,
-      authorization,
-      method,
-    } = options;
+  // Read the options once, when the route is created.
+  const {
+    params: paramsSchema,
+    searchParams: searchParamsSchema,
+    headers: headersSchema,
+    body: bodySchema,
+    corsStrategy = "none",
+    context: contextFn,
+    authorization,
+    method,
+    maxContentLength,
+  } = options;
 
+  return async function action({ request, params }: ActionFunctionArgs) {
     if (corsStrategy !== "none" && request.method.toUpperCase() === "OPTIONS") {
       return apiCors(request, json({}));
     }
@@ -972,37 +1044,6 @@ export function createActionPATApiRoute<
         parsedHeaders = headers.data;
       }
 
-      let parsedBody: any = undefined;
-      if (bodySchema) {
-        const rawBody = await request.text();
-        if (rawBody.length === 0) {
-          return await wrapResponse(
-            request,
-            json({ error: "Request body is empty" }, { status: 400 }),
-            corsStrategy !== "none"
-          );
-        }
-
-        const rawParsedJson = safeJsonParse(rawBody);
-        if (!rawParsedJson) {
-          return await wrapResponse(
-            request,
-            json({ error: "Invalid JSON" }, { status: 400 }),
-            corsStrategy !== "none"
-          );
-        }
-
-        const body = bodySchema.safeParse(rawParsedJson);
-        if (!body.success) {
-          return await wrapResponse(
-            request,
-            json({ error: fromZodError(body.error).toString() }, { status: 400 }),
-            corsStrategy !== "none"
-          );
-        }
-        parsedBody = body.data;
-      }
-
       const apiVersion = getApiVersion(request);
 
       // `context` resolves the target org/project so the plugin can compute the
@@ -1035,17 +1076,22 @@ export function createActionPATApiRoute<
         }
         await assertUserActorScope(claims, ctx);
         authenticationResult = { userId: uatAuth.userId, userActor: claims };
+        notePersonalAccessTokenAuthentication(request, authenticationResult);
         ability = uatAuth.ability;
       } else {
         const patAuth = await rbac.authenticatePat(request, ctx);
         if (!patAuth.ok) {
           return await wrapResponse(
             request,
-            json({ error: patAuth.error }, { status: patAuth.status }),
+            json(personalAccessTokenAuthFailureBody(patAuth), { status: patAuth.status }),
             corsStrategy !== "none"
           );
         }
         authenticationResult = { userId: patAuth.userId };
+        notePersonalAccessTokenAuthentication(request, {
+          userId: patAuth.userId,
+          tokenId: patAuth.tokenId,
+        });
         ability = patAuth.ability;
         await updateLastAccessedAtIfStale(patAuth.tokenId, patAuth.lastAccessedAt);
       }
@@ -1057,7 +1103,7 @@ export function createActionPATApiRoute<
             request,
             json(
               {
-                error: "Unauthorized",
+                error: scopeAuthorizationError(authorization.action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1067,6 +1113,49 @@ export function createActionPATApiRoute<
             corsStrategy !== "none"
           );
         }
+      }
+
+      if (maxContentLength) {
+        const contentLength = request.headers.get("content-length");
+
+        if (!contentLength || parseInt(contentLength) > maxContentLength) {
+          return await wrapResponse(
+            request,
+            json({ error: "Request body too large" }, { status: 413 }),
+            corsStrategy !== "none"
+          );
+        }
+      }
+
+      let parsedBody: any = undefined;
+      if (bodySchema) {
+        const rawBody = await request.text();
+        if (rawBody.length === 0) {
+          return await wrapResponse(
+            request,
+            json({ error: "Request body is empty" }, { status: 400 }),
+            corsStrategy !== "none"
+          );
+        }
+
+        const rawParsedJson = safeJsonParse(rawBody);
+        if (!rawParsedJson) {
+          return await wrapResponse(
+            request,
+            json({ error: "Invalid JSON" }, { status: 400 }),
+            corsStrategy !== "none"
+          );
+        }
+
+        const body = bodySchema.safeParse(rawParsedJson);
+        if (!body.success) {
+          return await wrapResponse(
+            request,
+            json({ error: fromZodError(body.error).toString() }, { status: 400 }),
+            corsStrategy !== "none"
+          );
+        }
+        parsedBody = body.data;
       }
 
       // PAT auth carries `userId` but no environment — enrich the scope the
@@ -1147,7 +1236,8 @@ type ApiKeyActionRouteBuilderOptions<
       | z.ZodFirstPartySchemaTypes
       | z.ZodDiscriminatedUnion<any, any>
       ? z.infer<TSearchParamsSchema>
-      : undefined
+      : undefined,
+    subject: RbacSubject
   ) => Promise<TResource | undefined>;
   authorization?: {
     action: string;
@@ -1200,6 +1290,8 @@ type ApiKeyActionHandlerFunction<
     ? z.infer<TBodySchema>
     : undefined;
   authentication: ApiAuthenticationResultSuccess;
+  restrictedApiKey: boolean;
+  subject: RbacSubject;
   ability: RbacAbility;
   request: Request;
   resource?: TResource;
@@ -1236,6 +1328,8 @@ export function createActionApiRoute<
     corsStrategy = "none",
     authorization,
     maxContentLength,
+    method,
+    findResource,
   } = options;
 
   async function loader({ request, params }: LoaderFunctionArgs) {
@@ -1247,14 +1341,11 @@ export function createActionApiRoute<
   }
 
   async function action({ request, params }: ActionFunctionArgs) {
-    if (options.method) {
-      if (request.method.toUpperCase() !== options.method) {
+    if (method) {
+      if (request.method.toUpperCase() !== method) {
         return await wrapResponse(
           request,
-          json(
-            { error: "Method not allowed" },
-            { status: 405, headers: { Allow: options.method } }
-          ),
+          json({ error: "Method not allowed" }, { status: 405, headers: { Allow: method } }),
           corsStrategy !== "none"
         );
       }
@@ -1270,6 +1361,14 @@ export function createActionApiRoute<
         );
       }
       const { authentication: authenticationResult, ability } = authResult;
+      const orgContext = organizationContextOf(authenticationResult.environment);
+      // The request's own context too, for what runs outside the handler.
+      tenantContext.enrich(
+        tenantContextFromAuthEnvironment(
+          authenticationResult.environment,
+          authenticationResult.actor
+        )
+      );
       const restrictedKeyRejection = await rejectRestrictedKeyWithoutAuthorization({
         request,
         restrictedApiKey: authResult.restrictedApiKey,
@@ -1377,8 +1476,10 @@ export function createActionApiRoute<
       // is addressable by both `friendlyId` and `externalId` and a JWT minted
       // for either form should authorize both URL forms). Mirrors the
       // ordering in `createLoaderApiRoute`.
-      const resource = options.findResource
-        ? await options.findResource(parsedParams, authenticationResult, parsedSearchParams)
+      const resource = findResource
+        ? await organizationContext.run(orgContext, () =>
+            findResource(parsedParams, authenticationResult, parsedSearchParams, authResult.subject)
+          )
         : undefined;
 
       // Run authorization first — but with the resolved resource available
@@ -1405,7 +1506,7 @@ export function createActionApiRoute<
             request,
             json(
               {
-                error: "Unauthorized",
+                error: scopeAuthorizationError(action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1417,7 +1518,7 @@ export function createActionApiRoute<
         }
       }
 
-      if (options.findResource && !resource) {
+      if (findResource && !resource) {
         return await wrapResponse(
           request,
           json({ error: "Resource not found" }, { status: 404 }),
@@ -1431,16 +1532,20 @@ export function createActionApiRoute<
           authenticationResult.actor
         ),
         () =>
-          handler({
-            params: parsedParams,
-            searchParams: parsedSearchParams,
-            headers: parsedHeaders,
-            body: parsedBody,
-            authentication: authenticationResult,
-            ability,
-            request,
-            resource,
-          })
+          organizationContext.run(orgContext, () =>
+            handler({
+              params: parsedParams,
+              searchParams: parsedSearchParams,
+              headers: parsedHeaders,
+              body: parsedBody,
+              authentication: authenticationResult,
+              restrictedApiKey: authResult.restrictedApiKey,
+              subject: authResult.subject,
+              ability,
+              request,
+              resource,
+            })
+          )
       );
       return await wrapResponse(request, result, corsStrategy !== "none");
     } catch (error) {
@@ -1454,6 +1559,9 @@ export function createActionApiRoute<
           logBoundaryError("Unroutable id", error, request.url);
           return await wrapResponse(request, unroutable, corsStrategy !== "none");
         }
+
+        const busy = keyedWaitpointBudgetResponse(error, { url: sanitizeHttpUrl(request.url) });
+        if (busy) return await wrapResponse(request, busy, corsStrategy !== "none");
 
         logBoundaryError("Error in action", error, request.url);
 
@@ -1575,6 +1683,14 @@ export function createMultiMethodApiRoute<
         );
       }
       const { authentication: authenticationResult, ability } = authResult;
+      const orgContext = organizationContextOf(authenticationResult.environment);
+      // The request's own context too, for what runs outside the handler.
+      tenantContext.enrich(
+        tenantContextFromAuthEnvironment(
+          authenticationResult.environment,
+          authenticationResult.actor
+        )
+      );
       const restrictedKeyRejection = await rejectRestrictedKeyWithoutAuthorization({
         request,
         restrictedApiKey: authResult.restrictedApiKey,
@@ -1657,7 +1773,7 @@ export function createMultiMethodApiRoute<
             request,
             json(
               {
-                error: "Unauthorized",
+                error: scopeAuthorizationError(action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1708,14 +1824,16 @@ export function createMultiMethodApiRoute<
           authenticationResult.actor
         ),
         () =>
-          methodConfig.handler({
-            params: parsedParams,
-            searchParams: parsedSearchParams,
-            headers: parsedHeaders,
-            body: parsedBody,
-            authentication: authenticationResult,
-            request,
-          })
+          organizationContext.run(orgContext, () =>
+            methodConfig.handler({
+              params: parsedParams,
+              searchParams: parsedSearchParams,
+              headers: parsedHeaders,
+              body: parsedBody,
+              authentication: authenticationResult,
+              request,
+            })
+          )
       );
       return await wrapResponse(request, result, corsStrategy !== "none");
     } catch (error) {
@@ -1770,29 +1888,63 @@ type WorkerLoaderRouteBuilderOptions<
   params?: TParamsSchema;
   searchParams?: TSearchParamsSchema;
   headers?: THeadersSchema;
+  workerActionToken?: WorkerActionTokenRouteAction;
 };
+
+type WorkerActionTokenHandlerArgs = {
+  environmentId?: string;
+  sandboxRunId?: string;
+  tokenEnvironmentId?: string;
+  startVersion?: WorkerActionTokenStartVersion;
+};
+
+async function workerActionTokenHandlerArgs(
+  action: WorkerActionTokenRouteAction | undefined,
+  request: Request,
+  worker: AuthenticatedWorkerInstance,
+  params: unknown,
+  plain: { environmentId?: string; sandboxRunId?: string }
+): Promise<WorkerActionTokenHandlerArgs> {
+  const runFriendlyId =
+    typeof params === "object" && params !== null && "runFriendlyId" in params
+      ? params.runFriendlyId
+      : undefined;
+
+  if (!action || typeof runFriendlyId !== "string") {
+    return plain;
+  }
+
+  return applyWorkerActionTokenGate({
+    action,
+    request,
+    worker,
+    runFriendlyId,
+    ...plain,
+  });
+}
 
 type WorkerLoaderHandlerFunction<
   TParamsSchema extends AnyZodSchema | undefined,
   TSearchParamsSchema extends AnyZodSchema | undefined,
   THeadersSchema extends AnyZodSchema | undefined = undefined,
-> = (args: {
-  params: TParamsSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<TParamsSchema>
-    : undefined;
-  searchParams: TSearchParamsSchema extends
-    | z.ZodFirstPartySchemaTypes
-    | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<TSearchParamsSchema>
-    : undefined;
-  authenticatedWorker: AuthenticatedWorkerInstance;
-  request: Request;
-  headers: THeadersSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<THeadersSchema>
-    : undefined;
-  runnerId?: string;
-  environmentId?: string;
-}) => Promise<Response>;
+> = (
+  args: {
+    params: TParamsSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<TParamsSchema>
+      : undefined;
+    searchParams: TSearchParamsSchema extends
+      | z.ZodFirstPartySchemaTypes
+      | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<TSearchParamsSchema>
+      : undefined;
+    authenticatedWorker: AuthenticatedWorkerInstance;
+    request: Request;
+    headers: THeadersSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<THeadersSchema>
+      : undefined;
+    runnerId?: string;
+  } & WorkerActionTokenHandlerArgs
+) => Promise<Response>;
 
 export function createLoaderWorkerApiRoute<
   TParamsSchema extends AnyZodSchema | undefined = undefined,
@@ -1802,13 +1954,15 @@ export function createLoaderWorkerApiRoute<
   options: WorkerLoaderRouteBuilderOptions<TParamsSchema, TSearchParamsSchema, THeadersSchema>,
   handler: WorkerLoaderHandlerFunction<TParamsSchema, TSearchParamsSchema, THeadersSchema>
 ) {
-  return async function loader({ request, params }: LoaderFunctionArgs) {
-    const {
-      params: paramsSchema,
-      searchParams: searchParamsSchema,
-      headers: headersSchema,
-    } = options;
+  // Read the options once, when the route is created.
+  const {
+    params: paramsSchema,
+    searchParams: searchParamsSchema,
+    headers: headersSchema,
+    workerActionToken,
+  } = options;
 
+  return async function loader({ request, params }: LoaderFunctionArgs) {
     try {
       const service = new WorkerGroupTokenService();
       const authenticationResult = await service.authenticate(request);
@@ -1858,6 +2012,14 @@ export function createLoaderWorkerApiRoute<
       const runnerId = request.headers.get(WORKER_HEADERS.RUNNER_ID) ?? undefined;
       // `|| undefined` so a blank header can't become a zero-match snapshot filter (→ false reject).
       const environmentId = request.headers.get(WORKER_HEADERS.ENVIRONMENT_ID) || undefined;
+      const sandboxRunId = request.headers.get(WORKER_HEADERS.SANDBOX_RUN_ID) || undefined;
+      const tokenArgs = await workerActionTokenHandlerArgs(
+        workerActionToken,
+        request,
+        authenticationResult,
+        parsedParams,
+        { environmentId, sandboxRunId }
+      );
 
       const result = await handler({
         params: parsedParams,
@@ -1866,7 +2028,7 @@ export function createLoaderWorkerApiRoute<
         request,
         headers: parsedHeaders,
         runnerId,
-        environmentId,
+        ...tokenArgs,
       });
       return result;
     } catch (error) {
@@ -1900,6 +2062,7 @@ type WorkerActionRouteBuilderOptions<
   body?: TBodySchema;
   method?: "POST" | "PUT" | "DELETE" | "PATCH";
   bodyValidationErrorStatus?: 400 | 422 | ((error: z.ZodError) => 400 | 422);
+  workerActionToken?: WorkerActionTokenRouteAction;
 };
 
 type WorkerActionHandlerFunction<
@@ -1907,26 +2070,27 @@ type WorkerActionHandlerFunction<
   TSearchParamsSchema extends AnyZodSchema | undefined,
   THeadersSchema extends AnyZodSchema | undefined = undefined,
   TBodySchema extends AnyZodSchema | undefined = undefined,
-> = (args: {
-  params: TParamsSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<TParamsSchema>
-    : undefined;
-  searchParams: TSearchParamsSchema extends
-    | z.ZodFirstPartySchemaTypes
-    | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<TSearchParamsSchema>
-    : undefined;
-  authenticatedWorker: AuthenticatedWorkerInstance;
-  request: Request;
-  headers: THeadersSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<THeadersSchema>
-    : undefined;
-  body: TBodySchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
-    ? z.infer<TBodySchema>
-    : undefined;
-  runnerId?: string;
-  environmentId?: string;
-}) => Promise<Response>;
+> = (
+  args: {
+    params: TParamsSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<TParamsSchema>
+      : undefined;
+    searchParams: TSearchParamsSchema extends
+      | z.ZodFirstPartySchemaTypes
+      | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<TSearchParamsSchema>
+      : undefined;
+    authenticatedWorker: AuthenticatedWorkerInstance;
+    request: Request;
+    headers: THeadersSchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<THeadersSchema>
+      : undefined;
+    body: TBodySchema extends z.ZodFirstPartySchemaTypes | z.ZodDiscriminatedUnion<any, any>
+      ? z.infer<TBodySchema>
+      : undefined;
+    runnerId?: string;
+  } & WorkerActionTokenHandlerArgs
+) => Promise<Response>;
 
 export function createActionWorkerApiRoute<
   TParamsSchema extends AnyZodSchema | undefined = undefined,
@@ -1947,22 +2111,23 @@ export function createActionWorkerApiRoute<
     TBodySchema
   >
 ) {
+  // Read the options once, when the route is created.
+  const {
+    params: paramsSchema,
+    searchParams: searchParamsSchema,
+    body: bodySchema,
+    headers: headersSchema,
+    method,
+    bodyValidationErrorStatus,
+    workerActionToken,
+  } = options;
+
   return async function action({ request, params }: ActionFunctionArgs) {
-    if (options.method) {
-      if (request.method.toUpperCase() !== options.method) {
-        return json(
-          { error: "Method not allowed" },
-          { status: 405, headers: { Allow: options.method } }
-        );
+    if (method) {
+      if (request.method.toUpperCase() !== method) {
+        return json({ error: "Method not allowed" }, { status: 405, headers: { Allow: method } });
       }
     }
-
-    const {
-      params: paramsSchema,
-      searchParams: searchParamsSchema,
-      body: bodySchema,
-      headers: headersSchema,
-    } = options;
 
     try {
       const service = new WorkerGroupTokenService();
@@ -2019,9 +2184,9 @@ export function createActionWorkerApiRoute<
             { error: "Body Error", details: fromZodError(parsed.error).details },
             {
               status:
-                typeof options.bodyValidationErrorStatus === "function"
-                  ? options.bodyValidationErrorStatus(parsed.error)
-                  : (options.bodyValidationErrorStatus ?? 400),
+                typeof bodyValidationErrorStatus === "function"
+                  ? bodyValidationErrorStatus(parsed.error)
+                  : (bodyValidationErrorStatus ?? 400),
             }
           );
         }
@@ -2031,6 +2196,14 @@ export function createActionWorkerApiRoute<
       const runnerId = request.headers.get(WORKER_HEADERS.RUNNER_ID) ?? undefined;
       // `|| undefined` so a blank header can't become a zero-match snapshot filter (→ false reject).
       const environmentId = request.headers.get(WORKER_HEADERS.ENVIRONMENT_ID) || undefined;
+      const sandboxRunId = request.headers.get(WORKER_HEADERS.SANDBOX_RUN_ID) || undefined;
+      const tokenArgs = await workerActionTokenHandlerArgs(
+        workerActionToken,
+        request,
+        authenticationResult,
+        parsedParams,
+        { environmentId, sandboxRunId }
+      );
 
       const result = await handler({
         params: parsedParams,
@@ -2040,7 +2213,7 @@ export function createActionWorkerApiRoute<
         body: parsedBody,
         headers: parsedHeaders,
         runnerId,
-        environmentId,
+        ...tokenArgs,
       });
       return result;
     } catch (error) {

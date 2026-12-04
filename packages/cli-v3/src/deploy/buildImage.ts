@@ -1,9 +1,13 @@
 import { logger } from "../utilities/logger.js";
 import { depot } from "@depot/cli";
 import { x } from "tinyexec";
-import type { BuildManifest, BuildRuntime } from "@trigger.dev/core/v3/schemas";
+import type { BuildManifest, BuildRuntime, NamedMachine } from "@trigger.dev/core/v3/schemas";
+import { BUILDS_MACHINE_IMAGES_ARG, machineImageTag } from "@trigger.dev/core/v3/schemas";
+import { isNodelessBunRuntime } from "@trigger.dev/core/v3/build";
 import { networkInterfaces } from "os";
 import { join } from "path";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { safeReadJSONFile } from "../utilities/fileSystem.js";
 import { readFileSync } from "fs";
 
@@ -12,6 +16,7 @@ import { z } from "zod";
 import { assertExhaustive } from "../utilities/assertExhaustive.js";
 import { tryCatch } from "@trigger.dev/core";
 import type { CliApiClient } from "../apiClient.js";
+import { EMSIGN_COMPROMISE_REJECTED_INTERMEDIATES } from "./emsignRejectedIntermediates.js";
 
 export interface BuildImageOptions {
   // Common options
@@ -49,6 +54,11 @@ export interface BuildImageOptions {
   apiClient: CliApiClient;
   branchName?: string;
   buildEnvVars?: Record<string, string | undefined>;
+  /**
+   * The server stores machine images, so a local build builds them. Tasks on a machine fail
+   * indexing without it.
+   */
+  buildsMachineImages?: boolean;
   onLog?: (log: string) => void;
 
   // Optional deployment spinner
@@ -87,6 +97,7 @@ export async function buildImage(options: BuildImageOptions): Promise<BuildImage
     cacheCompression,
     compressionLevel,
     forceCompression,
+    buildsMachineImages,
     onLog,
   } = options;
 
@@ -117,6 +128,7 @@ export async function buildImage(options: BuildImageOptions): Promise<BuildImage
       cacheCompression,
       compressionLevel,
       forceCompression,
+      buildsMachineImages,
       onLog,
     });
   }
@@ -183,6 +195,8 @@ type BuildImageSuccess = {
   imageSizeBytes: number;
   logs: string;
   digest?: string;
+  /** Each named machine's image digest, by machine id. */
+  machineDigests?: Record<string, string>;
 };
 
 type BuildImageFailure = {
@@ -349,6 +363,7 @@ interface SelfHostedBuildImageOptions {
   cacheCompression?: "zstd" | "gzip";
   compressionLevel?: number;
   forceCompression?: boolean;
+  buildsMachineImages?: boolean;
   onLog?: (log: string) => void;
 }
 
@@ -538,36 +553,50 @@ async function localBuildImage(options: SelfHostedBuildImageOptions): Promise<Bu
 
   const projectCacheRef = getProjectCacheRefFromImageTag(imageTag);
 
-  const outputOptions = getOutputOptions({
-    imageTag,
-    push,
-    load,
-    compression,
-    compressionLevel,
-    forceCompression,
-    isLocalBuild: true,
-  });
+  // Outside the build context: a file written there by one build would change the next one's
+  // `COPY . .` and rebuild (and re-index) every stage after it.
+  const metadataDir = await mkdtemp(join(tmpdir(), "trigger-build-metadata-"));
 
-  const args = [
+  // A machine build reuses the stages the first build just made; with --no-cache, only its own
+  // stage is rebuilt.
+  const buildArgsFor = (
+    containerfile: string,
+    target: string | undefined,
+    tag: string,
+    metadataFile: string,
+    /** True skips the cache for every stage; stage names skip it for those stages. */
+    noCache: boolean | string[] | undefined
+  ) => [
     "buildx",
     "build",
     "--builder",
     builder,
     "-f",
-    "Containerfile",
-    options.noCache ? "--no-cache" : undefined,
-    ...(useRegistryCache
+    containerfile,
+    ...(target ? ["--target", target] : []),
+    noCache === true ? "--no-cache" : undefined,
+    ...(Array.isArray(noCache) ? noCache.flatMap((stage) => ["--no-cache-filter", stage]) : []),
+    // Only the deployment's image writes the cache tag. It is the repository's one mutable tag, so
+    // a tag per machine could not be written again on the next deploy.
+    ...(useRegistryCache && !target
       ? [
           "--cache-to",
           `type=registry,mode=max,image-manifest=true,oci-mediatypes=true,ref=${projectCacheRef}${
             cacheCompression === "zstd" ? ",compression=zstd" : ""
           }`,
-          "--cache-from",
-          `type=registry,ref=${projectCacheRef}`,
         ]
       : []),
+    ...(useRegistryCache ? ["--cache-from", `type=registry,ref=${projectCacheRef}`] : []),
     "--output",
-    outputOptions.join(","),
+    getOutputOptions({
+      imageTag: tag,
+      push,
+      load,
+      compression,
+      compressionLevel,
+      forceCompression,
+      isLocalBuild: true,
+    }).join(","),
     "--platform",
     options.imagePlatform,
     options.network ? `--network=${options.network}` : undefined,
@@ -575,7 +604,7 @@ async function localBuildImage(options: SelfHostedBuildImageOptions): Promise<Bu
     "--provenance",
     "false",
     "--metadata-file",
-    "metadata.json",
+    join(metadataDir, metadataFile),
     "--build-arg",
     `SOURCE_DATE_EPOCH=0`,
     "--build-arg",
@@ -592,29 +621,61 @@ async function localBuildImage(options: SelfHostedBuildImageOptions): Promise<Bu
     `TRIGGER_PREVIEW_BRANCH=${options.branchName ?? ""}`,
     "--build-arg",
     `TRIGGER_SECRET_KEY=${options.apiKey}`,
+    ...(options.buildsMachineImages ? ["--build-arg", `${BUILDS_MACHINE_IMAGES_ARG}=1`] : []),
     ...(buildArgs || []),
     ...(options.extraCACerts ? ["--build-arg", `NODE_EXTRA_CA_CERTS=${options.extraCACerts}`] : []),
     "--progress",
     "plain",
     ".", // The build context
-  ].filter(Boolean) as string[];
+  ];
 
-  logger.debug(`docker ${formatCommandForDiagnostics(args)}`, { cwd: options.cwd });
+  // Builds one stage and returns its manifest (list) digest, or false when the build failed.
+  const buildTarget = async (
+    containerfile: string,
+    target: string | undefined,
+    tag: string,
+    metadataFile: string,
+    noCache?: boolean | string[]
+  ): Promise<string | undefined | false> => {
+    const args = buildArgsFor(containerfile, target, tag, metadataFile, noCache).filter(
+      Boolean
+    ) as string[];
 
-  const buildProcess = x("docker", args, {
-    nodeOptions: {
-      cwd: options.cwd,
-    },
-  });
+    logger.debug(`docker ${formatCommandForDiagnostics(args)}`, { cwd: options.cwd });
 
-  for await (const line of buildProcess) {
-    // line will be from stderr/stdout in the order you'd see it in a term
-    errors.push(line);
-    logger.debug(line);
-    options.onLog?.(line);
-  }
+    const buildProcess = x("docker", args, {
+      nodeOptions: {
+        cwd: options.cwd,
+      },
+    });
 
-  if (buildProcess.exitCode !== 0) {
+    for await (const line of buildProcess) {
+      // line will be from stderr/stdout in the order you'd see it in a term
+      errors.push(line);
+      logger.debug(line);
+      options.onLog?.(line);
+    }
+
+    if (buildProcess.exitCode !== 0) {
+      return false;
+    }
+
+    const metadataPath = join(metadataDir, metadataFile);
+    const meta = BuildKitMetadata.safeParse(await safeReadJSONFile(metadataPath));
+
+    if (!meta.success) {
+      logger.error("Failed to parse build metadata", {
+        errors: meta.error.message,
+        path: metadataPath,
+      });
+      return undefined;
+    }
+
+    logger.debug("Parsed build metadata", { metadata: meta.data, path: metadataPath });
+    return meta.data["containerimage.digest"];
+  };
+
+  const buildFailed = async () => {
     if (cloudRegistryHost) {
       logger.debug(`Logging out from docker registry: ${cloudRegistryHost}`);
       await x("docker", ["logout", cloudRegistryHost]);
@@ -625,24 +686,56 @@ async function localBuildImage(options: SelfHostedBuildImageOptions): Promise<Bu
       error: "Error building image",
       logs: extractLogs(errors),
     };
+  };
+
+  const digest = await buildTarget(
+    "Containerfile",
+    undefined,
+    imageTag,
+    "metadata.json",
+    options.noCache
+  );
+  if (digest === false) {
+    return buildFailed();
   }
 
-  const metadataPath = join(options.cwd, "metadata.json");
-  const rawMetadata = await safeReadJSONFile(metadataPath);
+  // The indexer, which ran in that build, registered the machines its tasks use.
+  let machines: NamedMachine[] = [];
+  if (options.buildsMachineImages) {
+    const deployment = await apiClient.getDeployment(deploymentId);
+    if (!deployment.success) {
+      errors.push(`Failed to read the deployment's machines: ${deployment.error}`);
+      return buildFailed();
+    }
+    machines = deployment.data.worker?.machines ?? [];
+  }
 
-  const meta = BuildKitMetadata.safeParse(rawMetadata);
+  // The deployment's Containerfile plus a stage per machine, kept out of the build context.
+  const machineContainerfile = join(metadataDir, "Containerfile");
+  if (machines.length > 0) {
+    const containerfile = await readFile(join(options.cwd, "Containerfile"), "utf8");
+    await writeFile(machineContainerfile, withMachineStages(containerfile, machines));
+  }
 
-  let digest: string | undefined;
-  if (!meta.success) {
-    logger.error("Failed to parse metadata.json", {
-      errors: meta.error.message,
-      path: metadataPath,
-    });
-  } else {
-    logger.debug("Parsed metadata.json", { metadata: meta.data, path: metadataPath });
-
-    // Always use the manifest (list) digest
-    digest = meta.data["containerimage.digest"];
+  // Each target reuses the stages already built, so only the machine's own layers are new.
+  const machineDigests: Record<string, string> = {};
+  for (const machine of machines) {
+    const stage = machineStageName(machine.id);
+    const machineDigest = await buildTarget(
+      machineContainerfile,
+      stage,
+      machineImageTag(imageTag, machine.id),
+      `metadata-${machine.id}.json`,
+      options.noCache ? [machineBaseStageName(machine.id), stage] : undefined
+    );
+    if (machineDigest === false) {
+      return buildFailed();
+    }
+    if (!machineDigest) {
+      errors.push(`Building machine "${machine.id}" did not report an image digest`);
+      return buildFailed();
+    }
+    machineDigests[machine.id] = machineDigest;
   }
 
   // Get the image size
@@ -674,6 +767,7 @@ async function localBuildImage(options: SelfHostedBuildImageOptions): Promise<Bu
     ok: true as const,
     imageSizeBytes,
     digest,
+    ...(machines.length > 0 ? { machineDigests } : {}),
     logs: extractLogs(errors),
   };
 }
@@ -705,33 +799,141 @@ export type GenerateContainerfileOptions = {
   image: BuildManifest["image"];
   indexScript: string;
   entrypoint: string;
+  compiledRunWorker?: {
+    outfile: string;
+    entryPoints: string[];
+  };
+  compileCacheDir?: string;
 };
+
+/** Set in a named machine's image, so its runners only take warm starts for that machine. */
+const NAMED_MACHINE_ENV = "TRIGGER_NAMED_MACHINE";
+
+/** The Containerfile stage that builds a named machine's image. */
+function machineStageName(machineId: string): string {
+  return `machine-${machineId}`;
+}
+
+const FINAL_STAGE = "FROM base AS final\n";
+
+/**
+ * The stage with a machine's packages and instructions, which stays cached across deploys. Its
+ * prefix differs from `machineStageName`'s, so no two machine ids share a stage name.
+ */
+function machineBaseStageName(machineId: string): string {
+  return `machinebase-${machineId}`;
+}
+
+/**
+ * The deployment's Containerfile with two stages per machine. The customization goes on `base`,
+ * below the code, so its layers stay the same until the machine changes. The machine stage then
+ * repeats the final stage on top, so it runs exactly the deployment's code and index.
+ */
+export function withMachineStages(containerfile: string, machines: NamedMachine[]): string {
+  const finalStart = containerfile.lastIndexOf(FINAL_STAGE);
+  if (finalStart === -1) {
+    throw new Error("The Containerfile has no final stage to build machines from");
+  }
+  const finalStage = containerfile.slice(finalStart + FINAL_STAGE.length);
+  const stages = machines
+    .map((machine) => {
+      const pkgs = Array.from(new Set(machine.image?.pkgs ?? []))
+        .filter((pkg) => !DEFAULT_PACKAGES.includes(pkg))
+        .sort();
+      const instructions = (machine.image?.instructions ?? []).join("\n");
+      const customization = [
+        instructions,
+        pkgs.length > 0 ? aptInstall(pkgs, { repair: instructions.length > 0 }) : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      return `
+FROM base AS ${machineBaseStageName(machine.id)}
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+
+${customization}
+
+FROM ${machineBaseStageName(machine.id)} AS ${machineStageName(machine.id)}
+${finalStage}
+ENV ${NAMED_MACHINE_ENV}=${machine.id}
+`;
+    })
+    .join("");
+
+  return `${containerfile}\n${stages}`;
+}
+
+// "bun" and "bun-legacy" are the same node + bun image
+const BUN_LEGACY_BASE_IMAGE =
+  "triggerdotdev/bun:1.3-node20-bookworm@sha256:445d326788a0ba252e93c3923546fc06c44a5c303a0f476821f3f677864e160f";
+const BUN_LEGACY_BUILD_IMAGE =
+  "triggerdotdev/bun:1.3-node20-bookworm-build@sha256:3fbcebfc0eb098f70d7b3d29e81b26f59ef1c21887703b85621e9cfe50ab7bce";
 
 // Prebuilt in base-images/; both maps must be bumped together, from one publish run
 export const BASE_IMAGE: Record<BuildRuntime, string> = {
-  bun: "triggerdotdev/bun:1.3-node20-bookworm@sha256:25b467196277b9d75a37773ee36d28b65ca81a6f41786f7d7d7f1fad95fb5a31",
-  node: "triggerdotdev/node:24-bookworm@sha256:d2d0c01822409f6d2de1cc69a9e718424048fa12fc64b223dfa84f6db44d0ffd",
+  bun: BUN_LEGACY_BASE_IMAGE,
+  "bun-legacy": BUN_LEGACY_BASE_IMAGE,
+  "bun-1.4":
+    "triggerdotdev/bun:1.4-bookworm@sha256:91c471435cbf097e2301f17ec456cc398dc9ce9161d2317f4bbbd9cdae73a86e",
+  node: "triggerdotdev/node:24-bookworm@sha256:5e793c37441944a967373ccaa870eeadd53b002659833df18a1c6cc60ee3cd88",
   "node-22":
-    "triggerdotdev/node:22-bookworm@sha256:3d1b59a1d50c3df713078a7b18386441cf7fdbaeea6da799247df5a2e180bdd5",
+    "triggerdotdev/node:22-bookworm@sha256:fbff16cfafe759265990b1d221024fa23b1d22ecbd15aec9b6723293bb6d4b47",
   "node-24":
-    "triggerdotdev/node:24-bookworm@sha256:d2d0c01822409f6d2de1cc69a9e718424048fa12fc64b223dfa84f6db44d0ffd",
+    "triggerdotdev/node:24-bookworm@sha256:5e793c37441944a967373ccaa870eeadd53b002659833df18a1c6cc60ee3cd88",
   "node-26":
-    "triggerdotdev/node:26-bookworm@sha256:0e9b19f814f32d3766a8cf167835a499349df5bd34702611577b1f75bc2d2026",
+    "triggerdotdev/node:26-bookworm@sha256:b3bc8ac5962eb3fd94ea4a52d48f98b4844d036214222d14222b08ca0190e17e",
 };
 
 export const BUILD_IMAGE: Record<BuildRuntime, string> = {
-  bun: "triggerdotdev/bun:1.3-node20-bookworm-build@sha256:a2d5e6d1ec25946ca1d86abdd9ffb9c589376df64ee1b490c461607953931245",
-  node: "triggerdotdev/node:24-bookworm-build@sha256:19322289508ae9b4be0b769acac179637e4b57d363844682f4b116feb951267d",
+  bun: BUN_LEGACY_BUILD_IMAGE,
+  "bun-legacy": BUN_LEGACY_BUILD_IMAGE,
+  "bun-1.4":
+    "triggerdotdev/bun:1.4-bookworm-build@sha256:9b16175d5bd65d036beae9f04518c0b6c8327aa5d7855002188899fb6f9a7376",
+  node: "triggerdotdev/node:24-bookworm-build@sha256:a06fb6ae57b679ef6d26ced9665344fb975ea82c111838a42bf29255184de502",
   "node-22":
-    "triggerdotdev/node:22-bookworm-build@sha256:acc6f0143021f532b601bf9fa2cd7745b07612358f94acb8e1cd864468320a81",
+    "triggerdotdev/node:22-bookworm-build@sha256:de596e0723275d046710b19982cf3358f4a6ba84ecb51ef81db145b24924c3ac",
   "node-24":
-    "triggerdotdev/node:24-bookworm-build@sha256:19322289508ae9b4be0b769acac179637e4b57d363844682f4b116feb951267d",
+    "triggerdotdev/node:24-bookworm-build@sha256:a06fb6ae57b679ef6d26ced9665344fb975ea82c111838a42bf29255184de502",
   "node-26":
-    "triggerdotdev/node:26-bookworm-build@sha256:de5cdfd683dabad582182c79779135d59faac0e6893b6cf04520d5a0dc826dd7",
+    "triggerdotdev/node:26-bookworm-build@sha256:d9d5fcf3fef64b235b901a343d1fb6e9723c8521ac4e2f9a36a90c94874b3300",
 };
 
 // Preinstalled in the published base images; must match base-images/images.json
 export const DEFAULT_PACKAGES = ["busybox", "ca-certificates", "dumb-init", "git", "openssl"];
+
+export const EMSIGN_COMPROMISE_DISTRUSTED_ROOTS = [
+  "emSign_ECC_Root_CA_-_G3",
+  "emSign_Root_CA_-_C1",
+  "emSign_ECC_Root_CA_-_C3",
+  "Comodo_AAA_Services_root",
+];
+
+export const EMSIGN_REJECT_DIR = "/usr/local/share/ca-certificates/emsign-block";
+
+const OS_TRUST_STORE = "/etc/ssl/certs/ca-certificates.crt";
+
+const rejectCompromisedIntermediates = `RUN mkdir -p ${EMSIGN_REJECT_DIR} && \\
+${EMSIGN_COMPROMISE_REJECTED_INTERMEDIATES.map(
+  ({ file, pemLines }) =>
+    `  printf '%s\\n' \\\n${pemLines
+      .map((line) => `    '${line}' \\`)
+      .join("\n")}\n    > ${EMSIGN_REJECT_DIR}/${file}`
+).join(" && \\\n")}`;
+
+const distrustCompromisedRoots = `${rejectCompromisedIntermediates}
+RUN sed -i -E 's#^(mozilla/(${EMSIGN_COMPROMISE_DISTRUSTED_ROOTS.join(
+  "|"
+)})\\.crt)$#!\\1#' /etc/ca-certificates.conf && \\
+  update-ca-certificates --fresh
+ENV NODE_OPTIONS=--use-openssl-ca
+ENV SSL_CERT_FILE=\${SSL_CERT_FILE:-${OS_TRUST_STORE}} REQUESTS_CA_BUNDLE=\${REQUESTS_CA_BUNDLE:-${OS_TRUST_STORE}} PIP_CERT=\${PIP_CERT:-${OS_TRUST_STORE}}`;
+
+// A custom base image owns its own hardening, trust store included
+const trustStoreHardening = (customImage: string | undefined) =>
+  customImage ? "" : distrustCompromisedRoots;
 
 export async function generateContainerfile(options: GenerateContainerfileOptions) {
   switch (options.runtime) {
@@ -741,7 +943,9 @@ export async function generateContainerfile(options: GenerateContainerfileOption
     case "node-26": {
       return await generateNodeContainerfile(options);
     }
-    case "bun": {
+    case "bun":
+    case "bun-legacy":
+    case "bun-1.4": {
       return await generateBunContainerfile(options);
     }
   }
@@ -801,22 +1005,28 @@ const parseGenerateOptions = (options: GenerateContainerfileOptions) => {
 
   // Instructions run once (FROM base) since their downloads are unbounded;
   // package-only projects keep the prebuilt toolchain and repeat the small install
-  const buildStage = baseInstructions
+  const buildFromBase = Boolean(baseInstructions) && !options.image?.buildBase;
+  const buildStageCustomImage = buildFromBase ? options.image?.base : options.image?.buildBase;
+
+  const buildStage = buildFromBase
     ? `FROM base AS build
 
 RUN apt-get update && \\
   apt-get install -y --no-install-recommends ${TOOLCHAIN_PACKAGES} && \\
   apt-get clean && \\
   rm -rf /var/lib/apt/lists/*`
-    : `FROM ${BUILD_IMAGE[options.runtime]} AS build
+    : `FROM ${options.image?.buildBase ?? BUILD_IMAGE[options.runtime]} AS build
 
-ENV DEBIAN_FRONTEND=noninteractive${
-        userPackages.length > 0 ? `\n\n${aptInstall(userPackages, { repair: false })}` : ""
-      }`;
+ENV DEBIAN_FRONTEND=noninteractive${customization ? `\n\n${customization}` : ""}
+
+${trustStoreHardening(options.image?.buildBase)}`;
 
   return {
-    baseImage: BASE_IMAGE[options.runtime],
+    baseImage: options.image?.base ?? BASE_IMAGE[options.runtime],
     buildStage,
+    indexerNodeOptions: buildStageCustomImage
+      ? "--max_old_space_size=8192"
+      : "--max_old_space_size=8192 --use-openssl-ca",
     customization,
     buildArgs,
     buildEnvVars,
@@ -824,9 +1034,53 @@ ENV DEBIAN_FRONTEND=noninteractive${
   };
 };
 
+// Packages stay external and load from node_modules, which needs package.json lookups turned
+// back on.
+export function bunCompileArgs(
+  compiledRunWorker: NonNullable<GenerateContainerfileOptions["compiledRunWorker"]>
+) {
+  return [
+    "env",
+    // Bun inlines process.env.NODE_ENV when compiling the deployed worker.
+    "NODE_ENV=production",
+    "bun",
+    "build",
+    "--compile",
+    "--bytecode",
+    "--format=esm",
+    "--splitting",
+    "--sourcemap",
+    "--packages=external",
+    "--compile-autoload-package-json",
+    // The flags the task run process passes to bun when it starts an uncompiled worker
+    "--compile-exec-argv=--trace-uncaught --no-warnings",
+    "--root=/app",
+    // Keeps each file's on-disk name inside the executable, so the import.meta banner maps to it
+    "--entry-naming=[dir]/[name].mjs",
+    `--outfile=${compiledRunWorker.outfile}`,
+    ...new Set(compiledRunWorker.entryPoints),
+  ];
+}
+
+// Runs after the build commands, so files they generate are in the executable
+function bunCompileStep(compiledRunWorker: GenerateContainerfileOptions["compiledRunWorker"]) {
+  if (!compiledRunWorker) {
+    return "";
+  }
+
+  return `
+# Compile the run worker and the task files to bytecode, so runs start faster
+RUN ${JSON.stringify(bunCompileArgs(compiledRunWorker))}
+`;
+}
+
 async function generateBunContainerfile(options: GenerateContainerfileOptions) {
   const { baseImage, buildStage, buildArgs, buildEnvVars, postInstallCommands, customization } =
     parseGenerateOptions(options);
+
+  // The node-less images have no node binary, so the run controller itself runs under bun.
+  // The legacy node + bun image keeps the controller on node.
+  const controllerBinary = isNodelessBunRuntime(options.runtime) ? "bun" : "node";
 
   return `# syntax=docker/dockerfile:1
 # check=skip=SecretsUsedInArgOrEnv
@@ -835,6 +1089,8 @@ FROM ${baseImage} AS base
 ENV DEBIAN_FRONTEND=noninteractive
 
 ${customization}
+
+${trustStoreHardening(options.image?.base)}
 
 ${buildStage}
 
@@ -856,7 +1112,7 @@ ${postInstallCommands}
 
 # node_modules may not exist when there are no dependencies to install
 RUN mkdir -p node_modules
-
+${bunCompileStep(options.compiledRunWorker)}
 FROM scratch AS code
 
 COPY --from=build --exclude=node_modules /app /app
@@ -875,6 +1131,7 @@ ARG NODE_EXTRA_CA_CERTS
 ARG TRIGGER_SECRET_KEY
 ARG TRIGGER_API_URL
 ARG TRIGGER_PREVIEW_BRANCH
+ARG ${BUILDS_MACHINE_IMAGES_ARG}
 
 ENV TRIGGER_PROJECT_ID=\${TRIGGER_PROJECT_ID} \
     TRIGGER_DEPLOYMENT_ID=\${TRIGGER_DEPLOYMENT_ID} \
@@ -884,6 +1141,7 @@ ENV TRIGGER_PROJECT_ID=\${TRIGGER_PROJECT_ID} \
     TRIGGER_SECRET_KEY=\${TRIGGER_SECRET_KEY} \
     TRIGGER_API_URL=\${TRIGGER_API_URL} \
     TRIGGER_PREVIEW_BRANCH=\${TRIGGER_PREVIEW_BRANCH} \
+    ${BUILDS_MACHINE_IMAGES_ARG}=\${${BUILDS_MACHINE_IMAGES_ARG}} \
     NODE_EXTRA_CA_CERTS=\${NODE_EXTRA_CA_CERTS} \
     NODE_ENV=production
 
@@ -920,14 +1178,21 @@ COPY --from=code --chown=bun:bun /app ./
 # Copy the index.json file from the indexer stage
 COPY --from=indexer --chown=bun:bun /app/index.json ./
 
-ENTRYPOINT [ "dumb-init", "node", "${options.entrypoint}" ]
+ENTRYPOINT [ "dumb-init", "${controllerBinary}", "${options.entrypoint}" ]
 CMD []
-  `;
+`;
 }
 
 async function generateNodeContainerfile(options: GenerateContainerfileOptions) {
-  const { baseImage, buildStage, buildArgs, buildEnvVars, postInstallCommands, customization } =
-    parseGenerateOptions(options);
+  const {
+    baseImage,
+    buildStage,
+    indexerNodeOptions,
+    buildArgs,
+    buildEnvVars,
+    postInstallCommands,
+    customization,
+  } = parseGenerateOptions(options);
 
   return `# syntax=docker/dockerfile:1
 # check=skip=SecretsUsedInArgOrEnv
@@ -936,6 +1201,8 @@ FROM ${baseImage} AS base
 ENV DEBIAN_FRONTEND=noninteractive
 
 ${customization}
+
+${trustStoreHardening(options.image?.base)}
 
 ${buildStage}
 
@@ -982,6 +1249,7 @@ ARG NODE_EXTRA_CA_CERTS
 ARG TRIGGER_SECRET_KEY
 ARG TRIGGER_API_URL
 ARG TRIGGER_PREVIEW_BRANCH
+ARG ${BUILDS_MACHINE_IMAGES_ARG}
 
 ENV TRIGGER_PROJECT_ID=\${TRIGGER_PROJECT_ID} \
     TRIGGER_DEPLOYMENT_ID=\${TRIGGER_DEPLOYMENT_ID} \
@@ -991,10 +1259,11 @@ ENV TRIGGER_PROJECT_ID=\${TRIGGER_PROJECT_ID} \
     TRIGGER_SECRET_KEY=\${TRIGGER_SECRET_KEY} \
     TRIGGER_API_URL=\${TRIGGER_API_URL} \
     TRIGGER_PREVIEW_BRANCH=\${TRIGGER_PREVIEW_BRANCH} \
+    ${BUILDS_MACHINE_IMAGES_ARG}=\${${BUILDS_MACHINE_IMAGES_ARG}} \
     TRIGGER_LOG_LEVEL=debug \
     NODE_EXTRA_CA_CERTS=\${NODE_EXTRA_CA_CERTS} \
     NODE_ENV=production \
-    NODE_OPTIONS="--max_old_space_size=8192"
+    NODE_OPTIONS="${indexerNodeOptions}"
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
@@ -1028,10 +1297,17 @@ COPY --from=code --chown=node:node /app ./
 
 # Copy the index.json file from the indexer stage
 COPY --from=indexer --chown=node:node /app/index.json ./
-
+${
+  options.compileCacheDir
+    ? `
+# The indexer filled Node's compile cache, so runs skip compiling most of the bundle
+COPY --from=indexer --chown=node:node ${options.compileCacheDir} ${options.compileCacheDir}
+`
+    : ""
+}
 ENTRYPOINT [ "dumb-init", "node", "${options.entrypoint}" ]
 CMD []
-  `;
+`;
 }
 
 // If apiUrl is something like http://localhost:3030, we need to convert it to http://host.docker.internal:3030

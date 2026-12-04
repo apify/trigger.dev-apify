@@ -1,9 +1,16 @@
 import {
   discordVerifierConfig,
   stripeVerifierConfig,
+  webhookProviderConfigs,
   webhookSetupPrompts,
 } from "@trigger.dev/core/webhooks";
 import { describe, expect, it } from "vitest";
+import {
+  SECRET_CLEAR_APPROVAL,
+  SETUP_STEPS_APPROVAL,
+  SETUP_STEPS_LEAD_IN,
+  setupPromptField,
+} from "~/mcp/tools/format/webhooks";
 import { renderWebhookSetupPrompt, type WebhookSetupPromptEndpoint } from "~/v3/webhookSetupPrompt";
 
 const context = {
@@ -53,6 +60,8 @@ describe("renderWebhookSetupPrompt", () => {
     );
     expect(prompt).toContain("- support:events (agent support): every event");
     expect(prompt).toContain("stripe webhook_endpoints create");
+    expect(prompt).not.toContain("<untrusted-data");
+    expect(prompt).not.toContain(SETUP_STEPS_LEAD_IN);
     expect(prompt).toContain('projectRef "proj_abc", environment "dev", endpointId "wh_1"');
     expect(prompt).toContain("PUT https://api.example.test/api/v1/webhooks/endpoints/wh_1/secret");
     expect(prompt).toContain("Signing secret: not set");
@@ -72,6 +81,84 @@ describe("renderWebhookSetupPrompt", () => {
     expect(github).toContain("Find where github lets you add a webhook.");
   });
 
+  // Catches: an agent storing a provider-captured token with set_webhook_secret, which drops the
+  // capture marker and hides the token the user must paste back into the provider.
+  it("lets a capturing source store its own secret instead of asking for set_webhook_secret", () => {
+    const notion = endpoint({
+      source: "notion",
+      setupPrompt: webhookSetupPrompts.notion ?? null,
+      verifierArtifact: {
+        kind: "config",
+        config: webhookProviderConfigs.notion.config(),
+        secretCapture: webhookProviderConfigs.notion.secretCapture,
+      },
+    });
+
+    const before = renderWebhookSetupPrompt(notion, context);
+    expect(before).toContain("Don't store a secret.");
+    expect(before).not.toContain("Store it with `set_webhook_secret`");
+
+    const after = renderWebhookSetupPrompt({ ...notion, hasSigningSecret: true }, context);
+    expect(after).not.toContain("only replace it when");
+    // Clearing has to come before registering: the provider sends its token on creation.
+    expect(after.indexOf("Clear signing secret")).toBeLessThan(
+      after.indexOf("register the webhook URL")
+    );
+    expect(after).not.toContain(SETUP_STEPS_APPROVAL);
+    expect(after).not.toContain(SECRET_CLEAR_APPROVAL);
+    const dashboardNoSteps = renderWebhookSetupPrompt(
+      { ...notion, hasSigningSecret: true, setupPrompt: null },
+      context
+    );
+    expect(dashboardNoSteps).not.toContain(SECRET_CLEAR_APPROVAL);
+    for (const text of [after, dashboardNoSteps]) {
+      expect(text).toContain("(not just checking an existing one), first ask the user");
+    }
+
+    const render = (setupPrompt: string | null) =>
+      renderWebhookSetupPrompt(
+        { ...notion, hasSigningSecret: true, setupPrompt },
+        context,
+        setupPromptField
+      );
+    const inOrder = (text: string, ...parts: string[]) => {
+      const at = parts.map((part) => text.indexOf(part));
+      expect(at).not.toContain(-1);
+      expect(at).toEqual([...at].sort((a, b) => a - b));
+    };
+
+    const saved = render(notion.setupPrompt);
+    inOrder(saved, SETUP_STEPS_APPROVAL, "Clear signing secret", "register the webhook URL");
+    expect(saved).toContain(SETUP_STEPS_LEAD_IN);
+    expect(saved).not.toContain(SECRET_CLEAR_APPROVAL);
+
+    for (const setupPrompt of [null, "  \n "]) {
+      const text = render(setupPrompt);
+      inOrder(
+        text,
+        "If you're creating a new",
+        SECRET_CLEAR_APPROVAL,
+        "Clear signing secret",
+        "register the webhook URL"
+      );
+      expect(text).not.toContain(SETUP_STEPS_APPROVAL);
+      expect(text).not.toContain(SETUP_STEPS_LEAD_IN);
+    }
+    for (const consent of [SETUP_STEPS_APPROVAL, SECRET_CLEAR_APPROVAL, SETUP_STEPS_LEAD_IN]) {
+      expect(consent).toMatch(/user/i);
+      expect(consent).toMatch(/go-ahead|agree|approv/i);
+    }
+
+    const nothingToClear = renderWebhookSetupPrompt(
+      { ...notion, setupPrompt: null },
+      context,
+      setupPromptField
+    );
+    expect(nothingToClear).not.toContain(SETUP_STEPS_APPROVAL);
+    expect(nothingToClear).not.toContain(SECRET_CLEAR_APPROVAL);
+    expect(nothingToClear).not.toContain(SETUP_STEPS_LEAD_IN);
+  });
+
   it("asks for the public key on an asymmetric source and warns before replacing a set secret", () => {
     const prompt = renderWebhookSetupPrompt(
       endpoint({
@@ -84,7 +171,8 @@ describe("renderWebhookSetupPrompt", () => {
 
     expect(prompt).toContain("Public key: set");
     expect(prompt).toContain("Copy its public key and store it with `set_webhook_secret`.");
-    expect(prompt).toContain("A public key is already set; replacing it breaks deliveries");
+    expect(prompt).toContain("A public key is already set; only replace it when");
+    expect(prompt).toContain("pass `previousSecretTtlSeconds`");
   });
 
   it("asks which events to send when nothing subscribes yet", () => {

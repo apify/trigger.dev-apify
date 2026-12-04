@@ -5,6 +5,7 @@ import { WorkerApiRunRestoreOutcomeRequestBody } from "@trigger.dev/core/v3/work
 import { z } from "zod";
 import { logger } from "~/services/logger.server";
 import { createActionWorkerApiRoute } from "~/services/routeBuilders/apiBuilder.server";
+import { containerQueueForComputeQueue, workerRegionRegistry } from "~/v3/workerRegions.server";
 
 export const action = createActionWorkerApiRoute(
   {
@@ -13,6 +14,7 @@ export const action = createActionWorkerApiRoute(
       snapshotFriendlyId: z.string(),
     }),
     body: z.compile(WorkerApiRunRestoreOutcomeRequestBody),
+    workerActionToken: "restore_outcome",
   },
   async ({
     authenticatedWorker,
@@ -35,6 +37,8 @@ export const action = createActionWorkerApiRoute(
         message: body.message,
         runnerId,
         environmentId,
+        fallbackWorkerQueue: (workerQueue) =>
+          containerQueueForComputeQueue(workerQueue, workerRegionRegistry.current() ?? []),
       });
     } catch (error) {
       if (error instanceof Response) {

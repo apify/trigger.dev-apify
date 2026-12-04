@@ -1,6 +1,11 @@
 import { getFormProps, getInputProps, useForm } from "@conform-to/react";
-import { parseWithZod } from "@conform-to/zod/v4";
-import { BookOpenIcon, ShieldCheckIcon, TrashIcon } from "@heroicons/react/20/solid";
+import { parseWithZod } from "~/utils/conform";
+import {
+  BookOpenIcon,
+  ExclamationTriangleIcon,
+  ShieldCheckIcon,
+  TrashIcon,
+} from "@heroicons/react/20/solid";
 import { ShieldExclamationIcon } from "@heroicons/react/24/solid";
 import { DialogClose } from "@radix-ui/react-dialog";
 import { Form, useActionData, useFetcher } from "@remix-run/react";
@@ -10,10 +15,13 @@ import { typedjson, useTypedLoaderData } from "remix-typedjson";
 import { z } from "zod";
 import { PageBody, PageContainer } from "~/components/layout/AppLayout";
 import { Button, LinkButton } from "~/components/primitives/Buttons";
+import { McpClientName } from "~/components/mcp/McpClientName";
+import { Badge } from "~/components/primitives/Badge";
 import { Callout } from "~/components/primitives/Callout";
 import { ClipboardField } from "~/components/primitives/ClipboardField";
 import { DateTime } from "~/components/primitives/DateTime";
 import { Dialog, DialogContent, DialogHeader, DialogTrigger } from "~/components/primitives/Dialog";
+import { ExpiryDatePicker, type ExpiryPreset } from "~/components/ExpiryDatePicker";
 import { Fieldset } from "~/components/primitives/Fieldset";
 import { FormButtons } from "~/components/primitives/FormButtons";
 import { FormError } from "~/components/primitives/FormError";
@@ -37,15 +45,24 @@ import {
 import { SimpleTooltip } from "~/components/primitives/Tooltip";
 import { redirectWithSuccessMessage } from "~/models/message.server";
 import { prisma } from "~/db.server";
+import { extractClientIp } from "~/utils/extractClientIp.server";
+import { mcpBlockingOrganizations } from "~/mcp/policy/mcpAccess.server";
+import { logger } from "~/services/logger.server";
 import { rbac } from "~/services/rbac.server";
 import {
   type CreatedPersonalAccessToken,
   type ObfuscatedPersonalAccessToken,
   createPersonalAccessToken,
   getValidPersonalAccessTokens,
+  isAllowedPersonalAccessTokenExpiry,
+  type PersonalAccessTokenExpiryOption,
+  personalAccessTokenExpiryOptions,
   revokePersonalAccessToken,
 } from "~/services/personalAccessToken.server";
+import { requireRecentMfa } from "~/services/mfa/mfaPolicy.server";
 import { requireUserId } from "~/services/session.server";
+import { apiKeyExpiryDay, apiKeyExpiryTimestamp } from "~/utils/apiKeyExpiry";
+import { hasConnectionTypes, mcpClientKindLabel } from "~/utils/mcpClient";
 import { docsPath, personalAccessTokensPath } from "~/utils/pathBuilder";
 
 import { WhenAgentUnavailable } from "~/components/dashboard-agent/WhenAgentUnavailable";
@@ -104,6 +121,7 @@ async function loadSystemRolesForUser(userId: string) {
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const userId = await requireUserId(request);
+  await requireRecentMfa(request, { userId, action: "accessTokens" });
 
   try {
     const [personalAccessTokens, { roles, userRoleId, orgId: _orgId }] = await Promise.all([
@@ -132,21 +150,34 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // has no TokenRole store, so only surface it when a plugin is
     // installed. Tokens without a cap (legacy, or created when no
     // plugin was present) render as "-".
+    const blocking = await mcpBlockingOrganizations(userId, [
+      ...new Set(personalAccessTokens.flatMap((pat) => pat.mcpClient?.id ?? [])),
+    ]).catch((error: unknown) => {
+      logger.warn("Couldn't read where the user's MCP connections are blocked", { userId, error });
+      return new Map<string, string[]>();
+    });
+    const withBlocks = personalAccessTokens.map(({ mcpClient, ...pat }) => {
+      if (!mcpClient) return { ...pat, mcpClient: null, blockedIn: [] };
+      const { id, ...client } = mcpClient;
+      return { ...pat, mcpClient: client, blockedIn: blocking.get(id) ?? [] };
+    });
+
     const showMaxRole = await rbac.isUsingPlugin();
     const tokensWithMaxRole = showMaxRole
       ? await Promise.all(
-          personalAccessTokens.map(async (pat) => ({
+          withBlocks.map(async (pat) => ({
             ...pat,
             maxRole: (await rbac.getTokenRole(pat.id))?.name ?? null,
           }))
         )
-      : personalAccessTokens.map((pat) => ({ ...pat, maxRole: null as string | null }));
+      : withBlocks.map((pat) => ({ ...pat, maxRole: null as string | null }));
 
     return typedjson({
       personalAccessTokens: tokensWithMaxRole,
       roles,
       defaultRoleId,
       showMaxRole,
+      expiryOptions: personalAccessTokenExpiryOptions(),
     });
   } catch (error) {
     if (error instanceof Response) {
@@ -172,6 +203,8 @@ const CreateTokenSchema = z.discriminatedUnion("action", [
     // dropdown and submits no roleId; the action passes that through
     // and createPersonalAccessToken just doesn't write a TokenRole.
     roleId: z.string().optional(),
+    // Checked against the allowed range in the action.
+    expiresAt: z.coerce.date({ error: "Choose when the token expires" }),
   }),
   z.object({
     action: z.literal("revoke"),
@@ -190,6 +223,7 @@ export const action: ActionFunction = async ({ request }) => {
 
   switch (submission.value.action) {
     case "create": {
+      await requireRecentMfa(request, { userId, action: "accessTokens" });
       try {
         // Revalidate the submitted roleId against the plan-allowed set
         // — the loader filters the picker, but a hand-crafted POST can
@@ -208,10 +242,29 @@ export const action: ActionFunction = async ({ request }) => {
           }
         }
 
+        const { expiresAt } = submission.value;
+        if (!isAllowedPersonalAccessTokenExpiry(expiresAt)) {
+          const { options, maxDays } = personalAccessTokenExpiryOptions();
+          const longest = options.find((option) => option.value === maxDays)?.label;
+          return json(
+            submission.reply({
+              fieldErrors: {
+                expiresAt: [`Choose a date from today to ${longest} from now`],
+              },
+            }),
+            { status: 400 }
+          );
+        }
+
         const tokenResult = await createPersonalAccessToken({
           name: submission.value.tokenName,
           userId,
           roleId: submittedRoleId,
+          expiresAt,
+          auditSource: {
+            ip: extractClientIp(request.headers.get("x-forwarded-for")),
+            userAgent: request.headers.get("user-agent"),
+          },
         });
 
         return json({ ...submission.reply(), payload: { token: tokenResult } });
@@ -240,8 +293,9 @@ export const action: ActionFunction = async ({ request }) => {
 };
 
 export default function Page() {
-  const { personalAccessTokens, roles, defaultRoleId, showMaxRole } =
+  const { personalAccessTokens, roles, defaultRoleId, showMaxRole, expiryOptions } =
     useTypedLoaderData<typeof loader>();
+  const showConnectionType = hasConnectionTypes(personalAccessTokens);
 
   return (
     <PageContainer>
@@ -263,7 +317,11 @@ export default function Page() {
             </DialogTrigger>
             <DialogContent className="max-w-md">
               <DialogHeader>Create a Personal Access Token</DialogHeader>
-              <CreatePersonalAccessToken roles={roles} defaultRoleId={defaultRoleId} />
+              <CreatePersonalAccessToken
+                roles={roles}
+                defaultRoleId={defaultRoleId}
+                expiryOptions={expiryOptions}
+              />
             </DialogContent>
           </Dialog>
         </PageAccessories>
@@ -276,11 +334,13 @@ export default function Page() {
               <TableRow>
                 <TableHeaderCell>Name</TableHeaderCell>
                 <TableHeaderCell>Token</TableHeaderCell>
+                {showConnectionType && <TableHeaderCell>Connection type</TableHeaderCell>}
                 {showMaxRole && (
                   <TableHeaderCell tooltip={MAX_ROLE_EXPLANATION}>Maximum role</TableHeaderCell>
                 )}
                 <TableHeaderCell>Created</TableHeaderCell>
                 <TableHeaderCell>Last accessed</TableHeaderCell>
+                <TableHeaderCell>Expires</TableHeaderCell>
                 <TableHeaderCell hiddenLabel>Delete</TableHeaderCell>
               </TableRow>
             </TableHeader>
@@ -289,8 +349,24 @@ export default function Page() {
                 personalAccessTokens.map((personalAccessToken) => {
                   return (
                     <TableRow key={personalAccessToken.id} className="group">
-                      <TableCell>{personalAccessToken.name}</TableCell>
+                      <TableCell>
+                        <span className="inline-flex items-center gap-1.5">
+                          {personalAccessToken.name}
+                          {personalAccessToken.blockedIn.length > 0 && (
+                            <McpBlockedIndicator blockedIn={personalAccessToken.blockedIn} />
+                          )}
+                        </span>
+                      </TableCell>
                       <TableCell>{personalAccessToken.obfuscatedToken}</TableCell>
+                      {showConnectionType && (
+                        <TableCell>
+                          {personalAccessToken.mcpClient ? (
+                            <McpClientLabel client={personalAccessToken.mcpClient} />
+                          ) : (
+                            <span className="text-text-dimmed">-</span>
+                          )}
+                        </TableCell>
+                      )}
                       {showMaxRole && <TableCell>{personalAccessToken.maxRole ?? "-"}</TableCell>}
                       <TableCell>
                         <DateTime date={personalAccessToken.createdAt} />
@@ -298,6 +374,35 @@ export default function Page() {
                       <TableCell>
                         {personalAccessToken.lastAccessedAt ? (
                           <DateTime date={personalAccessToken.lastAccessedAt} />
+                        ) : (
+                          "Never"
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {personalAccessToken.expiresAt && personalAccessToken.isExpiringSoon ? (
+                          <SimpleTooltip
+                            button={
+                              <span className="inline-flex items-center gap-1 text-warning">
+                                <ExclamationTriangleIcon className="size-4 shrink-0" />
+                                <span>
+                                  Expires <DateTime date={personalAccessToken.expiresAt} />
+                                </span>
+                              </span>
+                            }
+                            content="To get a token with a later expiry, create a new one."
+                          />
+                        ) : personalAccessToken.expiresAt && personalAccessToken.isExpired ? (
+                          <ExpiredLabel>
+                            Expired <DateTime date={personalAccessToken.expiresAt} />
+                          </ExpiredLabel>
+                        ) : personalAccessToken.expiresAt ? (
+                          <DateTime date={personalAccessToken.expiresAt} />
+                        ) : personalAccessToken.idleTimeoutLabel !== null ? (
+                          personalAccessToken.isExpired ? (
+                            <ExpiredLabel>Expired (unused)</ExpiredLabel>
+                          ) : (
+                            `After ${personalAccessToken.idleTimeoutLabel} unused`
+                          )
                         ) : (
                           "Never"
                         )}
@@ -310,7 +415,7 @@ export default function Page() {
                   );
                 })
               ) : (
-                <TableBlankRow colSpan={showMaxRole ? 6 : 5}>
+                <TableBlankRow colSpan={6 + Number(showMaxRole) + Number(showConnectionType)}>
                   <Paragraph
                     variant="base/bright"
                     className="flex items-center justify-center py-8"
@@ -329,17 +434,88 @@ export default function Page() {
 
 type SystemRole = { id: string; name: string; description: string };
 
+function McpClientLabel({
+  client,
+}: {
+  client: Omit<NonNullable<ObfuscatedPersonalAccessToken["mcpClient"]>, "id">;
+}) {
+  return (
+    <SimpleTooltip
+      tabbable
+      asChild
+      button={
+        <button type="button" className="cursor-default">
+          <Badge variant="extra-small">MCP</Badge>
+        </button>
+      }
+      content={
+        <span className="flex items-center gap-1.5">
+          <McpClientName client={client} />
+          <span>· {mcpClientKindLabel(client.kind)}</span>
+        </span>
+      }
+    />
+  );
+}
+
+function McpBlockedIndicator({ blockedIn }: { blockedIn: string[] }) {
+  const where = blockedIn.join(", ");
+  const text = `Blocked in ${where}. This connection can't use MCP tools for ${
+    blockedIn.length === 1 ? "that organization" : "those organizations"
+  } until an admin unblocks it on the Access page.`;
+  return (
+    <SimpleTooltip
+      tabbable
+      button={
+        <ExclamationTriangleIcon
+          role="img"
+          aria-label={text}
+          className="size-3.5 shrink-0 text-warning"
+        />
+      }
+      content={text}
+      className="max-w-[260px]"
+      disableHoverableContent
+    />
+  );
+}
+
+/** An expired token, styled like an expired API key: dimmed, with a warning icon. */
+function ExpiredLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="inline-flex items-center gap-1 text-text-dimmed">
+      <ExclamationTriangleIcon className="size-4 shrink-0" />
+      <span>{children}</span>
+    </span>
+  );
+}
+
 function CreatePersonalAccessToken({
   roles,
   defaultRoleId,
+  expiryOptions,
 }: {
   roles: SystemRole[];
   defaultRoleId: string;
+  expiryOptions: {
+    options: PersonalAccessTokenExpiryOption[];
+    defaultDays: number;
+    maxDays: number;
+  };
 }) {
   const fetcher = useFetcher<typeof action>();
   const lastSubmission = fetcher.data as any;
+  const expiryPresets: ExpiryPreset[] = expiryOptions.options.map((option) => ({
+    value: String(option.value),
+    label: `In ${option.label}`,
+    days: option.value,
+  }));
+  const [expiration, setExpiration] = useState(String(expiryOptions.defaultDays));
+  const [expiryDate, setExpiryDate] = useState<Date | undefined>(() =>
+    apiKeyExpiryDay(new Date(), expiryOptions.defaultDays)
+  );
 
-  const [form, { tokenName }] = useForm({
+  const [form, { tokenName, expiresAt }] = useForm({
     id: "create-personal-access-token",
     // TODO: type this
     lastResult: lastSubmission as any,
@@ -379,6 +555,11 @@ function CreatePersonalAccessToken({
             icon={<ShieldExclamationIcon className="size-5 text-success" />}
             className="mt-3"
           />
+          {token.expiresAt ? (
+            <Paragraph variant="small">
+              Expires <DateTime date={token.expiresAt} />
+            </Paragraph>
+          ) : null}
         </div>
       ) : (
         <fetcher.Form method="post" {...getFormProps(form)}>
@@ -429,6 +610,33 @@ function CreatePersonalAccessToken({
               </InputGroup>
             )}
 
+            <InputGroup>
+              <Label htmlFor="personal-access-token-expiry">Expiration</Label>
+              {expiryDate ? (
+                <input
+                  type="hidden"
+                  name={expiresAt.name}
+                  value={apiKeyExpiryTimestamp(expiryDate).toISOString()}
+                />
+              ) : null}
+              <ExpiryDatePicker
+                id="personal-access-token-expiry"
+                presets={expiryPresets}
+                maxDays={expiryOptions.maxDays}
+                expiration={expiration}
+                date={expiryDate}
+                onChange={(nextExpiration, date) => {
+                  setExpiration(nextExpiration);
+                  setExpiryDate(date);
+                }}
+              />
+              <Hint>
+                The token stops working at the end of the chosen day, UTC. Create a new one to
+                replace it.
+              </Hint>
+              <FormError id={expiresAt.errorId}>{expiresAt.errors}</FormError>
+            </InputGroup>
+
             <FormButtons
               confirmButton={
                 <Button type="submit" variant={"primary/small"}>
@@ -448,7 +656,11 @@ function CreatePersonalAccessToken({
   );
 }
 
-function RevokePersonalAccessToken({ token }: { token: ObfuscatedPersonalAccessToken }) {
+function RevokePersonalAccessToken({
+  token,
+}: {
+  token: Pick<ObfuscatedPersonalAccessToken, "id" | "name"> & { mcpClient: object | null };
+}) {
   const lastSubmission = useActionData();
 
   const [form, _fields] = useForm({
@@ -476,6 +688,12 @@ function RevokePersonalAccessToken({ token }: { token: ObfuscatedPersonalAccessT
               <Paragraph className="mb-1">
                 Are you sure you want to revoke "{token.name}"? This can't be reversed.
               </Paragraph>
+              {token.mcpClient ? (
+                <Paragraph className="mb-1">
+                  This revokes this connection only. Other connections the same MCP client has on
+                  your account keep working; each is listed separately.
+                </Paragraph>
+              ) : null}
               <FormButtons
                 confirmButton={
                   <Form method="post" {...getFormProps(form)}>

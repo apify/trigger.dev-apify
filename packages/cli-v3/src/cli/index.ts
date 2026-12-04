@@ -12,6 +12,8 @@ import { configureProjectsCommand } from "../commands/projects/index.js";
 import { configurePromoteCommand } from "../commands/promote.js";
 import { configureRunsCommand } from "../commands/runs/index.js";
 import { configureSwitchProfilesCommand } from "../commands/switch.js";
+import { configureTasksCommand } from "../commands/tasks/index.js";
+import { configureWebhooksCommand } from "../commands/webhooks/index.js";
 import { configureUpdateCommand } from "../commands/update.js";
 import { configureWhoamiCommand } from "../commands/whoami.js";
 import { configureMintTokenCommand } from "../commands/mint-token.js";
@@ -28,7 +30,7 @@ export const program = new Command();
 
 program
   .name(COMMAND_NAME)
-  .description("Create, run locally and deploy Trigger.dev background tasks.")
+  .description("Create, run locally and deploy Trigger.dev tasks and AI agents.")
   .version(VERSION, "-v, --version", "Display the version number");
 
 configureLoginCommand(program);
@@ -47,6 +49,8 @@ configurePreviewCommand(program);
 configureProjectsCommand(program);
 configureOrgsCommand(program);
 configureRunsCommand(program);
+configureTasksCommand(program);
+configureWebhooksCommand(program);
 configureAnalyzeCommand(program);
 configureMcpCommand(program);
 configureReportCommand(program);

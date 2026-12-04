@@ -51,9 +51,9 @@ const batch = await myTask.batchTrigger([
 
 </CodeGroup>
 
-This will create a run with the tags `user_123456` and `org_abcdefg`. They look like this in the runs table:
+This will create a run with the tags `user_123456` and `org_abcdefg`. Tags that use a colon, like `org:acme_123`, show the prefix and the value separately in the runs table:
 
-![How tags appear in the dashboard](/images/tags-org-user.png)
+<DashboardFigure name="runs-list-tags" />
 
 ### 2. Adding tags inside the `run` function
 
@@ -102,9 +102,9 @@ You can filter runs by tags in the dashboard and in the SDK.
 
 ### In the dashboard
 
-On the Runs page open the filter menu, choose "Tags" and then start typing in the name of the tag you want to filter by. You can select it and it will restrict the results to only runs with that tag. You can add multiple tags to filter by more than one.
+On the Runs page open **More filters**, choose "Tags" and then start typing in the name of the tag you want to filter by. You can select it and it will restrict the results to only runs with that tag. You can add multiple tags to filter by more than one.
 
-![Filter by tags](/images/tags-filtering.png)
+<DashboardFigure name="runs-list-filter-tags" highlight="more-filters:1, tags:2" />
 
 ### Using `runs.list()`
 
@@ -118,3 +118,9 @@ for await (const run of runs.list({ tag: "user_123456", status: ["COMPLETED"] })
   console.log(run.id, run.taskIdentifier, run.finishedAt, run.tags);
 }
 ```
+
+<Tip>
+  To follow runs with a tag as they change, use
+  [`runs.subscribeToRunsWithTag()`](/realtime/backend/subscribe) instead of polling `runs.list()`.
+  See [runs.list() best practices](/runs/list-best-practices).
+</Tip>

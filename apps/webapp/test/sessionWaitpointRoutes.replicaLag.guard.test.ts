@@ -99,6 +99,8 @@ vi.mock("~/services/realtime/sessionRunManager.server", () => ({
 // Waitpoint completion downstream: orthogonal. Record the engine call; canned packet.
 vi.mock("~/v3/runEngine.server", () => ({
   engine: {
+    // Existing legacy-route fixture remains on its disabled waitpoint path.
+    waitpointSystem: { isWaitpointStoreEnabled: async () => false },
     completeWaitpoint: vi.fn(async (args: any) => {
       H.engine.calls.push(args);
       return { id: args.id };
@@ -147,7 +149,13 @@ async function seedTenant(prisma: PrismaClient, suffix: string) {
       shortcode: `short_${suffix}`,
     },
   });
-  return { organization, project, environment };
+  // The completion routes read environment.organization.id (to route the continuation by org), so the
+  // authenticated environment must carry the nested organization, as AuthenticatedEnvironment does.
+  return {
+    organization,
+    project,
+    environment: { ...environment, organization: { id: organization.id } },
+  };
 }
 
 function buildCreateRunInput(p: {
@@ -279,6 +287,55 @@ describe("route-session-waitpoint reads under replica lag", () => {
       expect(body.swapped).toBe(true);
       expect(body.runId).toBe(friendlyId);
       expect(body.error).toBeUndefined();
+    }
+  );
+
+  // Catches: a browser's public session token storing a handover, which the dashboard then shows as
+  // a mid-reply threshold move that never happened.
+  heteroPostgresTest(
+    "end-and-continue: only the run's own credential passes a handover to the swap",
+    async ({ prisma14 }) => {
+      const prisma = prisma14 as unknown as PrismaClient;
+      const suffix = `eac_handover_${seq++}`;
+      const seed = await seedTenant(prisma, suffix);
+      const runId = `run_${"b".repeat(21)}${seq}`;
+      const friendlyId = `run_call_${suffix}`;
+      H.store = new PostgresRunStore({ prisma, readOnlyPrisma: prisma });
+      await H.store.createRun(
+        buildCreateRunInput({
+          runId,
+          friendlyId,
+          organizationId: seed.organization.id,
+          projectId: seed.project.id,
+          runtimeEnvironmentId: seed.environment.id,
+        })
+      );
+      H.primary = prisma;
+      H.replica = prisma;
+      H.swap = { calls: [], result: { runId, swapped: true } };
+
+      const handler = await loadHandler(
+        "~/routes/api.v1.sessions.$session.end-and-continue",
+        "session"
+      );
+      const handover = { afterSteps: 2, messageId: "msg_1", thresholdVersion: "20261124.1" };
+      for (const type of ["PRIVATE", "PUBLIC_JWT"]) {
+        const res = await handler({
+          authentication: { type, environment: seed.environment },
+          params: { session: `session_${suffix}` },
+          body: { callingRunId: friendlyId, reason: "skew-threshold", handover },
+          resource: {
+            id: `session_${suffix}`,
+            friendlyId: `session_${suffix}`,
+            externalId: null,
+            closedAt: null,
+            expiresAt: null,
+          },
+        });
+        expect(res.status).toBe(200);
+      }
+
+      expect(H.swap.calls.map((call) => call.handover)).toEqual([handover, undefined]);
     }
   );
 

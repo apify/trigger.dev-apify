@@ -10,7 +10,14 @@ import {
   validatePartialFeatureFlags,
 } from "~/v3/featureFlags";
 import { env } from "~/env.server";
-import { stampMintKindFlip } from "~/v3/runOpsMigration/mintFlipGrace";
+import { isAlertsEnabledEnv } from "~/v3/canUseAlertsList";
+import {
+  type GraceMsFor,
+  STORE_FLAG_KEYS,
+  stampBooleanFlagGroups,
+  stampMintKindFlip,
+  storeFlagChangeRefusal,
+} from "~/v3/runOpsMigration/mintFlipGrace";
 import { stampMintShardSetFlip } from "~/v3/runOpsMigration/mintShardGrace";
 import { $transaction, boundedIn, prisma, type PrismaClientOrTransaction } from "~/db.server";
 
@@ -184,6 +191,15 @@ export function makeSetMultipleFlags(_prisma: PrismaClientOrTransaction = prisma
   };
 }
 
+/**
+ * The grace a graced flag change runs for. The waitpoint and checkpoint store flags have their
+ * own, shorter one (their engine readers use it too); the others use the mint flip grace.
+ */
+export const gracedFlagGraceMs: GraceMsFor = (primary) =>
+  STORE_FLAG_KEYS.includes(primary)
+    ? env.RUN_ENGINE_STORE_FLAGS_GRACE_MS
+    : env.RUN_OPS_MINT_FLIP_GRACE_MS;
+
 // The key topology lives in the shared module, because the admin page needs it too. This adds
 // the stamping behaviour, which is server-only.
 const GRACED_GLOBAL_GROUPS = GRACED_FLAG_GROUPS.map((group) => ({
@@ -248,12 +264,18 @@ async function lockGracedGroups(tx: PrismaClientOrTransaction): Promise<void> {
 }
 
 // Reads each group's current rows and returns the requested flags plus a fresh stamp for every
-// group the save actually changes. A group whose primary the save omits is left untouched.
+// group the save actually changes. A group whose primary the save omits is left untouched. Also
+// returns the rows it read and the DB time it stamped with, for the store flag check.
 async function stampGracedGroups(
   tx: PrismaClientOrTransaction,
   requestedFlags: Record<string, unknown>,
-  graceMs: number
-): Promise<Record<string, unknown>> {
+  graceMsFor: GraceMsFor,
+  replace: boolean
+): Promise<{
+  stamped: Record<string, unknown>;
+  existingGlobal: Record<string, unknown>;
+  nowMs: number;
+}> {
   const existingRows = await tx.featureFlag.findMany({
     where: { key: { in: boundedIn(GRACED_GLOBAL_KEYS) } },
     select: { key: true, value: true },
@@ -269,9 +291,32 @@ async function stampGracedGroups(
 
   let stamped: Record<string, unknown> = { ...requestedFlags };
   for (const group of GRACED_GLOBAL_GROUPS) {
-    stamped = group.stamp(existingGlobal, stamped, now.getTime(), graceMs);
+    if (group.booleanRule) continue;
+    stamped = group.stamp(existingGlobal, stamped, now.getTime(), graceMsFor(group.primary));
   }
-  return stamped;
+  // The stored global rows are both the record being written and the baseline.
+  stamped = stampBooleanFlagGroups(
+    existingGlobal,
+    existingGlobal,
+    stamped,
+    now.getTime(),
+    graceMsFor,
+    {
+      replace,
+    }
+  );
+  return { stamped, existingGlobal, nowMs: now.getTime() };
+}
+
+// Throws when the write changes a store flag whose last change is still in its grace.
+function refuseStoreFlagChangeInGrace(
+  existingGlobal: Record<string, unknown>,
+  written: Record<string, unknown>,
+  nowMs: number,
+  graceMsFor: GraceMsFor
+) {
+  const refusal = storeFlagChangeRefusal(existingGlobal, written, undefined, nowMs, graceMsFor);
+  if (refusal) throw refusal;
 }
 
 // Merge-semantics write: sets what the caller asked for, stamps any graced group it changes, and
@@ -279,11 +324,23 @@ async function stampGracedGroups(
 export async function applyGlobalGracedFlips(
   client: PrismaClient,
   requestedFlags: Partial<z.infer<typeof FeatureFlagCatalogSchema>>,
-  graceMs: number
+  graceMsFor: GraceMsFor
 ): Promise<{ key: string; value: any }[]> {
   const applied = await $transaction(client, "applyGlobalGracedFlips", async (tx) => {
     await lockGracedGroups(tx);
-    const stamped = await stampGracedGroups(tx, withoutDerivedKeys(requestedFlags), graceMs);
+    const { stamped, existingGlobal, nowMs } = await stampGracedGroups(
+      tx,
+      withoutDerivedKeys(requestedFlags),
+      graceMsFor,
+      false
+    );
+    // Merge semantics: every row the save omits stays as it is.
+    refuseStoreFlagChangeInGrace(
+      existingGlobal,
+      { ...existingGlobal, ...stamped },
+      nowMs,
+      graceMsFor
+    );
     return makeSetMultipleFlags(tx)(stamped as Partial<z.infer<typeof FeatureFlagCatalogSchema>>);
   });
 
@@ -304,6 +361,8 @@ export async function applyGlobalGracedFlips(
 // without its primary keeps being served: {set: [], prevSet: [a], flippedAt: t} resolves to [a]
 // for the rest of the window, which would mint into a shard the operator just removed. The
 // delete ignores `isProtected` for the derived keys for the same reason.
+// A "keepOn" boolean group is the exception: its stamps outlive the primary, and record on when
+// an on primary is removed (stampBooleanRemoval).
 export async function replaceGlobalFeatureFlags(
   client: PrismaClient,
   params: {
@@ -311,7 +370,7 @@ export async function replaceGlobalFeatureFlags(
     catalogKeys: FeatureFlagKey[];
     isManagedCloud: boolean;
     unlockLockedFlags: boolean;
-    graceMs: number;
+    graceMsFor: GraceMsFor;
   }
 ): Promise<void> {
   const requestedFlags = withoutDerivedKeys(params.requestedFlags);
@@ -324,7 +383,12 @@ export async function replaceGlobalFeatureFlags(
 
   const applied = await $transaction(client, "replaceGlobalFeatureFlags", async (tx) => {
     await lockGracedGroups(tx);
-    const stamped = await stampGracedGroups(tx, requestedFlags, params.graceMs);
+    const { stamped, existingGlobal, nowMs } = await stampGracedGroups(
+      tx,
+      requestedFlags,
+      params.graceMsFor,
+      true
+    );
 
     const toWrite: Record<string, unknown> = {};
     const keysToDelete: string[] = [];
@@ -335,6 +399,13 @@ export async function replaceGlobalFeatureFlags(
       if (group) {
         if (requestedFlags[group.primary] !== undefined) {
           if (stamped[key] !== undefined) {
+            toWrite[key] = stamped[key];
+          }
+        } else if (group.booleanRule) {
+          // The primary goes unless protected; its stamps stay, so the grace survives removal.
+          if (key === group.primary) {
+            if (!isProtected(key)) keysToDelete.push(key);
+          } else if (stamped[key] !== undefined) {
             toWrite[key] = stamped[key];
           }
         } else if (!isProtected(group.primary)) {
@@ -349,6 +420,15 @@ export async function replaceGlobalFeatureFlags(
         keysToDelete.push(key);
       }
     }
+
+    const written = { ...existingGlobal };
+    for (const key of keysToDelete) delete written[key];
+    refuseStoreFlagChangeInGrace(
+      existingGlobal,
+      Object.assign(written, toWrite),
+      nowMs,
+      params.graceMsFor
+    );
 
     // One round trip to learn the stored values, then a write only for what actually differs.
     // makeSetMultipleFlags upserts sequentially, so an unchanged flag costs a round trip for
@@ -389,6 +469,7 @@ export async function globalFeatureFlags() {
       hasAiAccess: env.AI_FEATURES_ENABLED === "1",
       hasDashboardAgentAccess: env.DASHBOARD_AGENT_ENABLED === "1",
       hasPrivateConnections: env.PRIVATE_CONNECTIONS_ENABLED === "1",
+      alertsEnabled: isAlertsEnabledEnv(env.ALERTS_ENABLED),
     },
   });
 }

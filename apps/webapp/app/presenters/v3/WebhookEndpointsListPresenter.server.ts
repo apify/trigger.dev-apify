@@ -105,6 +105,7 @@ export class WebhookEndpointsListPresenter {
     search?: string;
     cursor?: string;
     direction?: Direction;
+    includeActivity?: boolean;
   }): Promise<WebhookEndpointsList> {
     const scope = {
       organizationId: params.organizationId,
@@ -188,10 +189,13 @@ export class WebhookEndpointsListPresenter {
     const page = fetched.slice(0, PAGE_SIZE);
     if (backward) page.reverse();
 
-    const activity = this.#activity(
-      scope,
-      page.map((row) => row.endpoint_id)
-    );
+    const activity =
+      params.includeActivity === false
+        ? Promise.resolve<EndpointActivity>({})
+        : this.#activity(
+            scope,
+            page.map((row) => row.endpoint_id)
+          );
     const filterOptions = await this.#filterOptions(scope);
 
     const endpoints: WebhookEndpointsListItem[] = page.map((row) => {
@@ -263,7 +267,7 @@ export class WebhookEndpointsListPresenter {
           toUnixTimestamp64Milli(max(delivery_created_at)) AS last_delivery_ms
         FROM (
           SELECT webhook_endpoint_id, delivery_id, argMax(status, _version) AS current_status, max(created_at) AS delivery_created_at
-          FROM trigger_dev.webhook_deliveries_v1
+          FROM trigger_dev.webhook_deliveries_v2
           WHERE organization_id = {organizationId: String}
             AND project_id = {projectId: String}
             AND environment_id = {environmentId: String}

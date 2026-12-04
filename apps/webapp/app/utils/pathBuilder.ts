@@ -1,10 +1,16 @@
-import type { RuntimeEnvironment, TaskRun, WorkerDeployment } from "@trigger.dev/database";
+import type {
+  RuntimeEnvironment,
+  TaskRun,
+  TaskTriggerSource,
+  WorkerDeployment,
+} from "@trigger.dev/database";
 import { z } from "zod";
 import { type TaskRunListSearchFilters } from "~/components/runs/v3/RunFilters";
 import type { Organization } from "~/models/organization.server";
 import type { Project } from "~/models/project.server";
 import { RUNS_BULK_INSPECTOR_OPEN_VALUE } from "~/routes/_app.orgs.$organizationSlug.projects.$projectParam.env.$envParam.runs._index/shouldRevalidateRunsList";
 import type { BillingMessageKey } from "./billingMessages";
+import { encodeErrorGroupScope, type ErrorGroupScope } from "./errorGroupScope";
 import { objectToSearchParams } from "./searchParams";
 import { type WaitpointSearchParams } from "~/components/runs/v3/WaitpointTokenFilters";
 export type OrgForPath = Pick<Organization, "slug">;
@@ -88,6 +94,45 @@ export function supportAccessRequestPath(organizationSlug: string) {
 /** The customer-facing Support Access settings page staff share with an org's admins. */
 export function organizationSupportAccessPath(organization: OrgForPath) {
   return `${organizationSettingsPath(organization)}/support-access`;
+}
+
+/** Filters the audit log page reads from its URL: ids, and a credential reference for `credential`. */
+export type AuditLogPathFilters = {
+  category?: string;
+  actor?: string;
+  project?: string;
+  environment?: string;
+  credential?: string;
+};
+
+export function organizationAuditLogPath(organization: OrgForPath, filters?: AuditLogPathFilters) {
+  const path = `${organizationSettingsPath(organization)}/audit-log`;
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(filters ?? {})) {
+    if (value) search.set(name, value);
+  }
+  const query = search.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+/**
+ * Everything done with one credential, in any category, project or environment. The reference
+ * (`key:<apiKeyId>`, `root:<environmentId>:<last4>`, ...) already names the key and where it lives.
+ */
+export function organizationAuditLogCredentialPath(organization: OrgForPath, credential: string) {
+  return organizationAuditLogPath(organization, { credential });
+}
+
+export function organizationAuditLogFilterOptionsPath(organization: OrgForPath) {
+  return `/resources/orgs/${organizationParam(organization)}/audit-log/filter-options`;
+}
+
+export function organizationSecurityPath(organization: OrgForPath) {
+  return `${organizationSettingsPath(organization)}/security`;
+}
+
+export function organizationAccessPath(organization: OrgForPath) {
+  return `${organizationSettingsPath(organization)}/access`;
 }
 
 /**
@@ -258,12 +303,45 @@ export function v3TasksStreamingPath(
   return `${v3EnvironmentPath(organization, project, environment)}/tasks/stream`;
 }
 
+export function v3SecurityNoticesPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentPath(organization, project, environment)}/security-notices`;
+}
+
 export function v3ApiKeysPath(
   organization: OrgForPath,
   project: ProjectForPath,
   environment: EnvironmentForPath
 ) {
   return `${v3EnvironmentPath(organization, project, environment)}/apikeys`;
+}
+
+export function v3ApiKeyPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  apiKeyId: string
+) {
+  return `${v3ApiKeysPath(organization, project, environment)}/${apiKeyId}`;
+}
+
+export function v3TrustedPublishingPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentPath(organization, project, environment)}/trusted-publishing`;
+}
+
+export function v3OidcPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentPath(organization, project, environment)}/oidc`;
 }
 
 export function v3BulkActionsPath(
@@ -299,6 +377,31 @@ export function v3NewEnvironmentVariablesPath(
   return `${v3EnvironmentVariablesPath(organization, project, environment)}/new`;
 }
 
+export function v3EnvironmentVariableKeyPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  key: string
+) {
+  return `${v3EnvironmentVariablesPath(organization, project, environment)}/key/${encodeURIComponent(key)}`;
+}
+
+export function v3EnvironmentVariablesComparePath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentVariablesPath(organization, project, environment)}/compare`;
+}
+
+export function v3EnvironmentVariablesAttentionPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentVariablesPath(organization, project, environment)}/attention`;
+}
+
 export function v3ProjectAlertsPath(
   organization: OrgForPath,
   project: ProjectForPath,
@@ -307,12 +410,69 @@ export function v3ProjectAlertsPath(
   return `${v3EnvironmentPath(organization, project, environment)}/alerts`;
 }
 
+export function v3ProjectAlertChannelsPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3ProjectAlertsPath(organization, project, environment)}/channels`;
+}
+
+export function v3ProjectLegacyAlertsPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3ProjectAlertsPath(organization, project, environment)}/legacy`;
+}
+
+export function v3AlertPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  alertId: string
+) {
+  return `${v3ProjectAlertsPath(organization, project, environment)}/${alertId}`;
+}
+
 export function v3NewProjectAlertPath(
   organization: OrgForPath,
   project: ProjectForPath,
   environment: EnvironmentForPath
 ) {
   return `${v3ProjectAlertsPath(organization, project, environment)}/new`;
+}
+
+export type AlertDraftPrefillParams =
+  | {
+      area?: "queues" | "runs" | "health" | "errors";
+      capability?: string;
+      scope?: "queue" | "queuePattern" | "task" | "all";
+      scopeValue?: string;
+    }
+  | { capability?: string; scope: ErrorGroupScope; scopeValue?: undefined };
+
+/** Links to the alerts list with `?create=1` and optional prefill params, opening
+ * the DashboardAgentPanel in creation mode. Params match `resolveAlertDraftPrefill`. */
+export function v3AlertCreatePath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  prefill?: AlertDraftPrefillParams
+) {
+  const base = v3ProjectAlertsPath(organization, project, environment);
+  const flat =
+    prefill && typeof prefill.scope === "object"
+      ? {
+          capability: prefill.capability,
+          scope: "errorGroup",
+          scopeValue: encodeErrorGroupScope(prefill.scope),
+        }
+      : prefill;
+  const merged = { create: "1", ...flat };
+  const searchParams = objectToSearchParams(merged);
+  const qs = searchParams?.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 export function v3NewProjectAlertPathConnectToSlackPath(
@@ -473,6 +633,50 @@ export function v3ScheduledTaskPath(
   )}`;
 }
 
+export function v3BufferedTaskPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  taskSlug: string
+) {
+  return `${v3EnvironmentPath(organization, project, environment)}/tasks/buffered/${encodeURIComponent(
+    taskSlug
+  )}`;
+}
+
+/** The page of a task of any type: each type has its own. */
+export function v3TaskPagePath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  task: { slug: string; triggerSource: TaskTriggerSource }
+) {
+  switch (task.triggerSource) {
+    case "AGENT":
+      return v3AgentTaskPath(organization, project, environment, task.slug);
+    case "SCHEDULED":
+      return v3ScheduledTaskPath(organization, project, environment, task.slug);
+    case "WEBHOOK":
+      return v3WebhookTaskPath(organization, project, environment, task.slug);
+    case "BUFFERED":
+      return v3BufferedTaskPath(organization, project, environment, task.slug);
+    case "STANDARD":
+      return v3StandardTaskPath(organization, project, environment, task.slug);
+  }
+}
+
+export function v3ScheduledTaskSchedulePath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  taskSlug: string,
+  schedule: { friendlyId: string }
+) {
+  return `${v3ScheduledTaskPath(organization, project, environment, taskSlug)}/schedules/${encodeURIComponent(
+    schedule.friendlyId
+  )}`;
+}
+
 export function v3RunsPath(
   organization: OrgForPath,
   project: ProjectForPath,
@@ -512,7 +716,7 @@ export function v3RunPath(
   searchParams?: URLSearchParams
 ) {
   const query = searchParams ? `?${searchParams.toString()}` : "";
-  return `${v3RunsPath(organization, project, environment)}/${run.friendlyId}${query}`;
+  return `${v3RunsPath(organization, project, environment)}/${encodeURIComponent(run.friendlyId)}${query}`;
 }
 
 export function v3RunRedirectPath(
@@ -568,11 +772,13 @@ export function v3RunTraceChunkPath(
   organization: OrgForPath,
   project: ProjectForPath,
   environment: EnvironmentForPath,
-  run: v3RunForPath
+  run: v3RunForPath,
+  options?: { context?: "session" }
 ) {
-  return `/resources/orgs/${organizationParam(organization)}/projects/${projectParam(
+  const path = `/resources/orgs/${organizationParam(organization)}/projects/${projectParam(
     project
   )}/env/${environmentParam(environment)}/runs/${run.friendlyId}/trace-chunk`;
+  return options?.context ? `${path}?context=${options.context}` : path;
 }
 
 // Run status probe for the trace viewer's live-tail backstop.
@@ -596,6 +802,18 @@ export function v3SchedulePath(
   return `${v3EnvironmentPath(organization, project, environment)}/schedules/${
     schedule.friendlyId
   }`;
+}
+
+/** The schedule page's Upcoming calendar on its own (it takes `month`, `day` and `view`). */
+export function v3ScheduleCalendarResourcePath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  schedule: { friendlyId: string }
+) {
+  return `/resources/orgs/${organizationParam(organization)}/projects/${projectParam(
+    project
+  )}/env/${environmentParam(environment)}/schedules/${schedule.friendlyId}/calendar`;
 }
 
 export function v3EditSchedulePath(
@@ -684,6 +902,32 @@ export function v3SessionPath(
   session: { friendlyId: string }
 ) {
   return `${v3SessionsPath(organization, project, environment)}/${session.friendlyId}`;
+}
+
+// A page of a session's runs for the Trace tab, newest first.
+export function v3SessionRunsPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  session: { friendlyId: string }
+) {
+  return `/resources/orgs/${organizationParam(organization)}/projects/${projectParam(
+    project
+  )}/env/${environmentParam(environment)}/sessions/${encodeURIComponent(session.friendlyId)}/runs`;
+}
+
+// A page of a session's saved transcript: the newest, or the one `before` a message id.
+export function v3SessionTranscriptPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath,
+  sessionParam: string,
+  before?: string
+) {
+  const path = `/resources/orgs/${organizationParam(organization)}/projects/${projectParam(
+    project
+  )}/env/${environmentParam(environment)}/sessions/${encodeURIComponent(sessionParam)}/transcript`;
+  return before ? `${path}?before=${encodeURIComponent(before)}` : path;
 }
 
 export function v3BatchPath(
@@ -793,7 +1037,7 @@ export function v3ErrorPath(
   environment: EnvironmentForPath,
   error: { fingerprint: string }
 ) {
-  return `${v3ErrorsPath(organization, project, environment)}/${error.fingerprint}`;
+  return `${v3ErrorsPath(organization, project, environment)}/${encodeURIComponent(error.fingerprint)}`;
 }
 
 export function v3DeploymentsPath(
@@ -821,7 +1065,7 @@ export function v3DeploymentVersionPath(
   environment: EnvironmentForPath,
   version: string
 ) {
-  return `${v3DeploymentsPath(organization, project, environment)}?version=${version}`;
+  return `${v3DeploymentsPath(organization, project, environment)}?version=${encodeURIComponent(version)}`;
 }
 
 export function branchesPath(
@@ -864,6 +1108,14 @@ export function regionsPath(
   return `${v3EnvironmentPath(organization, project, environment)}/regions`;
 }
 
+export function sessionUpgradesPath(
+  organization: OrgForPath,
+  project: ProjectForPath,
+  environment: EnvironmentForPath
+) {
+  return `${v3EnvironmentPath(organization, project, environment)}/session-upgrades`;
+}
+
 export function v3BillingPath(organization: OrgForPath, message?: BillingMessageKey) {
   return `${organizationPath(organization)}/settings/billing${
     message ? `?message=${encodeURIComponent(message)}` : ""
@@ -872,6 +1124,14 @@ export function v3BillingPath(organization: OrgForPath, message?: BillingMessage
 
 export function v3BillingLimitsPath(organization: OrgForPath) {
   return `${organizationPath(organization)}/settings/billing-limits`;
+}
+
+export function sideMenuPreferencesPath() {
+  return `/resources/preferences/sidemenu`;
+}
+
+export function slackSupportInvitePath(organization: OrgForPath) {
+  return `/resources/orgs/${organizationParam(organization)}/slack-support-invite`;
 }
 
 export function v3PrivateConnectionsPath(organization: OrgForPath) {

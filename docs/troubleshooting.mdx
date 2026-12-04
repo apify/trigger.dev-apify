@@ -53,9 +53,30 @@ If you see "Connection error" when running `trigger login` (or "Failed to create
 2. **VPN or firewall:** Disconnect from VPN or check firewall/proxy; try `npx trigger.dev@latest login --log-level debug` for more detail.
 3. **TLS / certificate store:** Node may use a different CA store than your OS (e.g. `curl` works but the CLI fails). Try `export NODE_EXTRA_CA_CERTS=/etc/ssl/cert.pem` (macOS/Linux) then login again, or reinstall Node so it gets updated certs. Behind a corporate proxy or custom CA? Set `NODE_EXTRA_CA_CERTS` to that CA file.
 
+### `personal_access_token_expired` or `cli_login_expired`
+
+If a request fails with `401` and one of these codes, the token has expired:
+
+- **`personal_access_token_expired`**: a personal access token from the dashboard reached the expiry date chosen when it was created. Create a new one on the [Personal Access Tokens](https://cloud.trigger.dev/account/tokens) page and replace the old one wherever it's stored. See [PAT expiry](/management/authentication#pat-expiry).
+- **`cli_login_expired`**: a CLI or MCP login went unused for 7 days. Run `npx trigger.dev@latest login`. With a CLI version before 4.8.4, `login` can't replace an expired login, so run `trigger.dev logout` first. See [CLI login expiry](/cli-login-commands#login-expiry).
+
 ### Runs never dequeue in dev
 
 If runs sit in the queue and never start while running `trigger.dev dev`, check whether you have more than one local instance running against the same project. Each project has a single dev environment, and only one `trigger.dev dev` instance can consume from it at a time, so a second instance causes runs to be split between them and some appear stuck. Keep a single `trigger.dev dev` running per project. [Upvote isolated dev sessions](https://triggerdev.featurebase.app/p/isolated-dev-sessions-for-multiple-local-trigger-dev-instances) if you need to run multiple local instances.
+
+### Install scripts blocked by npm 12
+
+npm 12 blocks dependency install scripts by default, so installing `trigger.dev` warns that install scripts were blocked for packages such as `esbuild` and `@depot/cli`. You can ignore it. Both find their binaries through optional platform packages, so `trigger dev` and `trigger deploy` work without the scripts. Don't install with `--omit=optional`, which removes those packages.
+
+### `localStorage` warning on Node 25 and later
+
+On Node 25 and later, `trigger dev` can print a warning about `localStorage` when it starts, sometimes prefixed with `Error:`. On Node 25.9 it reads ``Warning: `--localstorage-file` was provided without a valid path``. A dependency of the SDK checks for `localStorage` when it's imported, and Node warns about it. If `trigger dev` still reaches "Local worker ready", the warning is harmless.
+
+To hide it, turn off Node's web storage in the shell you run `trigger dev` from. This also turns off `localStorage` inside your tasks while they run locally:
+
+```bash
+export NODE_OPTIONS="${NODE_OPTIONS:-} --no-experimental-webstorage"
+```
 
 ## Deployment
 
@@ -251,7 +272,7 @@ If runs are staying in the `QUEUED` state for extended periods, check your concu
 **Solutions:**
 
 - **Increase concurrency limits** - If you're on a paid plan, increase your environment concurrency limit via the dashboard
-- **Review queue concurrency limits** - Check if individual queues have restrictive `concurrencyLimit` settings
+- **Review concurrency settings** - Check if your tasks have restrictive `concurrency` settings, or your queues a restrictive legacy `concurrencyLimit`. See [Concurrency](/concurrency)
 - **Check for stuck runs** - See if stalled runs are blocking new executions
 
 ### Runs queued because a billing limit was reached
@@ -268,7 +289,7 @@ If you see a `TASK_RUN_STALLED_EXECUTING` error it means that we didn't receive 
 
 <Note>
 
-If this was a dev run, then most likely the `trigger.dev dev` CLI was stopped, and it wasn't an issue with your code.
+If this was a dev run, then most likely the `trigger.dev dev` CLI was stopped or lost its connection, and it wasn't an issue with your code. A dev run that stalls while it waits on a waitpoint, such as `wait.forToken()`, fails with `TASK_RUN_STALLED_EXECUTING_WITH_WAITPOINTS`. The run stays in the CLI process while it waits, so keep `trigger.dev dev` running until the run resumes.
 
 </Note>
 

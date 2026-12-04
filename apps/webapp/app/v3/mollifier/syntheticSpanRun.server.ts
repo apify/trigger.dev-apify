@@ -7,6 +7,7 @@ import {
 } from "@trigger.dev/core/v3/serverOnly";
 import { MachinePresetName } from "@trigger.dev/core/v3/schemas";
 import type { SpanRun } from "~/presenters/v3/SpanPresenter.server";
+import { isBufferedWindowRun } from "~/v3/buffer/replayWindowPayload";
 import type { SyntheticRun } from "./readFallback.server";
 
 // `SyntheticRun.machinePreset` is sourced from the snapshot payload as
@@ -71,10 +72,12 @@ export async function buildSyntheticSpanRun(args: {
       ? "inactive"
       : undefined;
 
-  const taskKind = RunAnnotations.safeParse(run.annotations).data?.taskKind;
+  const annotations = RunAnnotations.safeParse(run.annotations).data;
+  const taskKind = annotations?.taskKind;
   const isAgentRun = taskKind === "AGENT";
   const isScheduled = taskKind === "SCHEDULED";
   const isWebhook = taskKind === "WEBHOOK";
+  const isBufferedTask = isBufferedWindowRun(annotations);
 
   const queueName = run.queue ?? "task/";
   const isCancelled = run.status === "CANCELED";
@@ -113,6 +116,7 @@ export async function buildSyntheticSpanRun(args: {
     executedAt: null,
     updatedAt: run.cancelledAt ?? run.createdAt,
     delayUntil: run.delayUntil ?? null,
+    queuedAt: null,
     expiredAt: null,
     // Symmetric with `ApiRetrieveRunPresenter` — FAILED buffered runs
     // must surface a non-null `completedAt` so the run-detail panel
@@ -140,11 +144,14 @@ export async function buildSyntheticSpanRun(args: {
     debounce: null,
     schedule: undefined,
     webhook: undefined,
+    buffer: undefined,
     queue: {
       name: queueName,
       isCustomQueue: !queueName.startsWith("task/"),
       concurrencyKey: run.concurrencyKey ?? null,
     },
+    // A buffered run has no gates yet: the engine compiles them when it takes the run.
+    gates: null,
     tags: run.runTags,
     baseCostInCents: 0,
     costInCents: 0,
@@ -156,6 +163,8 @@ export async function buildSyntheticSpanRun(args: {
     isAgentRun,
     isScheduled,
     isWebhook,
+    isBufferedTask,
+    executionPolicy: annotations?.executionPolicy,
     payload,
     payloadType: run.payloadType ?? "application/json",
     output: undefined,
@@ -197,6 +206,8 @@ export async function buildSyntheticSpanRun(args: {
     engine: "V2",
     region: null,
     workerQueue: run.workerQueue ?? "",
+    workerCell: undefined,
+    workerLane: undefined,
     traceId: run.traceId ?? "",
     spanId: run.spanId ?? "",
     isCached: false,

@@ -306,6 +306,43 @@ export async function updateChatOpenModePreference({
   `;
 }
 
+export function hasRequestedBetaAccess(
+  preferences: DashboardPreferences,
+  feature: string,
+  organizationId: string
+) {
+  return preferences.betaAccessRequests?.[feature]?.includes(organizationId) ?? false;
+}
+
+export async function recordBetaAccessRequest({
+  user,
+  feature,
+  organizationId,
+}: {
+  user: UserFromSession;
+  feature: string;
+  organizationId: string;
+}) {
+  if (user.isImpersonating) {
+    return;
+  }
+
+  return mutateDashboardPreferences(user.id, (prefs) => {
+    if (hasRequestedBetaAccess(prefs, feature, organizationId)) {
+      return undefined;
+    }
+
+    const requests = prefs.betaAccessRequests ?? {};
+    return {
+      ...prefs,
+      betaAccessRequests: {
+        ...requests,
+        [feature]: [...(requests[feature] ?? []), organizationId],
+      },
+    };
+  });
+}
+
 export async function clearCurrentProject({ user }: { user: UserFromSession }) {
   if (user.isImpersonating) {
     return;
@@ -447,7 +484,9 @@ export async function removeFavoritesByUrlSubstring({
   return mutateDashboardPreferences(user.id, (prefs) => {
     const currentSideMenu = SideMenuPreferences.parse(prefs.sideMenu ?? {});
     const favorites = currentSideMenu.favorites ?? [];
-    const remaining = favorites.filter((favorite) => !favorite.url.includes(substring));
+    const remaining = favorites.filter(
+      (favorite) => !`${favorite.url.replace(/[?#].*$/, "")}/`.includes(`${substring}/`)
+    );
 
     if (remaining.length === favorites.length) {
       return undefined;

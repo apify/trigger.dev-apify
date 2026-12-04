@@ -12,7 +12,7 @@ Monitor your usage dashboard to understand your spending patterns. You can see:
 - Number of runs by task
 - Spikes in your daily usage
 
-![Usage dashboard](./images/usage-dashboard.png)
+<DashboardFigure name="usage" />
 
 You can view your usage page by clicking the "Organization" menu in the top left of the dashboard and then clicking "Usage".
 
@@ -189,6 +189,10 @@ export const waitpointTask = task({
 ```
 
 Waiting saves you compute, but it doesn't always free up concurrency — see [Wait](/wait).
+
+## Filter webhooks before they start runs
+
+Give each [webhook](/webhooks/overview) subscriber a [filter](/webhooks/filters) so it only runs for the events it handles. A delivery that no subscriber's filter matches starts no run for any subscriber, so you aren't charged for it. Filters only apply to subscribers: a run [waiting](/webhooks/waiters) for a matching webhook still resumes and uses compute. Receiving webhooks has no separate charge.
 
 ## Use debounce to consolidate multiple triggers
 

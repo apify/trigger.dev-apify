@@ -13,6 +13,10 @@ export type RedisWithClusterOptions = {
   keyPrefix?: string;
   /** Cap retries for a command before it rejects; `null` means unlimited (default: ioredis's default of 20). */
   maxRetriesPerRequest?: number | null;
+  /** Reject a command that gets no reply within this many ms (default: no timeout). */
+  commandTimeout?: number;
+  /** Reject commands while disconnected instead of queueing them; in cluster mode only at cluster level. */
+  enableOfflineQueue?: boolean;
 };
 
 export type RedisClient = Redis | Cluster;
@@ -39,6 +43,9 @@ export function createRedisClient(
 
     redis = new Redis.Cluster(nodes, {
       ...options.clusterOptions,
+      ...(options.enableOfflineQueue !== undefined
+        ? { enableOfflineQueue: options.enableOfflineQueue }
+        : {}),
       redisOptions: {
         connectionName,
         keyPrefix: options.keyPrefix,
@@ -49,6 +56,7 @@ export function createRedisClient(
         ...(options.maxRetriesPerRequest !== undefined
           ? { maxRetriesPerRequest: options.maxRetriesPerRequest }
           : {}),
+        ...(options.commandTimeout !== undefined ? { commandTimeout: options.commandTimeout } : {}),
         ...(options.tlsDisabled
           ? {
               checkServerIdentity: () => {
@@ -79,6 +87,10 @@ export function createRedisClient(
       reconnectOnError: defaultReconnectOnError,
       ...(options.maxRetriesPerRequest !== undefined
         ? { maxRetriesPerRequest: options.maxRetriesPerRequest }
+        : {}),
+      ...(options.commandTimeout !== undefined ? { commandTimeout: options.commandTimeout } : {}),
+      ...(options.enableOfflineQueue !== undefined
+        ? { enableOfflineQueue: options.enableOfflineQueue }
         : {}),
       ...(options.tlsDisabled ? {} : { tls: {} }),
     });

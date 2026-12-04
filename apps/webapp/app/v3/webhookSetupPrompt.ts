@@ -69,19 +69,29 @@ export function mcpEnvironmentName(type: string): string {
  * `setupPrompt` supplies the provider steps; this wraps it with the URL, the subscribers' filters (so
  * the agent subscribes to the right events) and how to generate or store the signing secret.
  */
+export type WebhookSetupPromptField = (value: string, kind: string) => string;
+
+const asText: WebhookSetupPromptField = (value) => value;
+
 export function renderWebhookSetupPrompt(
   endpoint: WebhookSetupPromptEndpoint,
-  context: WebhookSetupPromptContext
+  context: WebhookSetupPromptContext,
+  field: WebhookSetupPromptField = asText
 ): string {
-  const source = endpoint.source;
+  const source = field(endpoint.source, "webhook-source");
   const subscribers = webhookEndpointSubscribers(endpoint.routingTargets);
   const verifier = WebhookVerifierArtifact.safeParse(endpoint.verifierArtifact);
   const asymmetric =
     verifier.success && "config" in verifier.data && verifier.data.config.scheme === "asymmetric";
+  const capturesSecret =
+    verifier.success && "secretCapture" in verifier.data && Boolean(verifier.data.secretCapture);
   const environmentArgs = `projectRef "${context.projectRef}", environment "${context.environment}"${
-    context.branch ? `, branch "${context.branch}"` : ""
+    context.branch ? `, branch "${field(context.branch, "branch-name")}"` : ""
   }`;
   const apiBase = `${context.apiOrigin}/api/v1/webhooks/endpoints/${endpoint.friendlyId}`;
+  const providerSteps = endpoint.setupPrompt?.trim();
+  const approval = providerSteps ? field("", "webhook-setup-steps-approval") : "";
+  const clearApproval = providerSteps ? "" : field("", "webhook-secret-clear-approval");
 
   const lines: string[] = [
     `Register a Trigger.dev webhook endpoint with ${source}.`,
@@ -91,7 +101,7 @@ export function renderWebhookSetupPrompt(
     "## Endpoint",
     "",
     `- Endpoint id: ${endpoint.friendlyId}`,
-    `- Declared as: ${endpoint.declaredId}${endpoint.tenantId ? ` (tenant ${endpoint.tenantId})` : ""}`,
+    `- Declared as: ${field(endpoint.declaredId, "webhook-endpoint")}${endpoint.tenantId ? ` (tenant ${field(endpoint.tenantId, "webhook-endpoint")})` : ""}`,
     `- Webhook URL: ${context.webhookUrl}`,
     `- ${asymmetric ? "Public key" : "Signing secret"}: ${
       endpoint.hasSigningSecret ? "set" : "not set, so every delivery is rejected until it is"
@@ -112,11 +122,12 @@ export function renderWebhookSetupPrompt(
       ""
     );
     for (const subscriber of subscribers) {
-      const kind =
-        subscriber.type === "task" ? `task ${subscriber.taskId}` : `agent ${subscriber.taskId}`;
-      lines.push(
-        `- ${subscriber.id} (${kind}): ${subscriber.filter ? `\`${subscriber.filter}\`` : "every event"}`
-      );
+      const task = field(subscriber.taskId, "webhook-task");
+      const kind = subscriber.type === "task" ? `task ${task}` : `agent ${task}`;
+      const filter = subscriber.filter
+        ? field(`\`${subscriber.filter}\``, "webhook-subscriber-filter")
+        : "every event";
+      lines.push(`- ${field(subscriber.id, "webhook-subscriber")} (${kind}): ${filter}`);
     }
   }
 
@@ -124,8 +135,12 @@ export function renderWebhookSetupPrompt(
     "",
     "## Steps",
     "",
-    `1. Register the webhook URL with ${source}, following the ${source} instructions below.`,
-    `2. ${secretStep(endpoint, asymmetric)}`,
+    // A source that sends its own secret does so the moment the webhook is created, and a set secret
+    // refuses it, so clearing has to come before registering a new one.
+    capturesSecret && endpoint.hasSigningSecret
+      ? `1. This endpoint already has a signing secret, and ${source} sends a new verification token as soon as a webhook is created. ${approval}If you're creating a new ${source} webhook (not just checking an existing one)${clearApproval ? `: ${clearApproval}Then ask` : ", first ask"} the user to select Clear signing secret in the Connect section of the endpoint page above. Then register the webhook URL with ${source}, following the ${source} instructions below.`
+      : `1. ${approval}Register the webhook URL with ${source}, following the ${source} instructions below.`,
+    `2. ${secretStep(endpoint, source, asymmetric, capturesSecret)}`,
     `3. Call \`get_webhook_endpoint_details\` and check that \`secretSet\` is true. If ${source} can send a test event, send one and confirm it shows up on the dashboard page above.`,
     "",
     "Treat the signing secret as a credential: pass it straight to the tool or API, and never print it, log it, write it to a file or commit it.",
@@ -142,17 +157,30 @@ export function renderWebhookSetupPrompt(
     "",
     `## ${source} instructions`,
     "",
-    endpoint.setupPrompt?.trim() ||
-      `Find where ${source} lets you add a webhook. Prefer its CLI or API when you have access; otherwise tell the user exactly where to go in its dashboard. Use the webhook URL above as the destination, and choose JSON if ${source} asks for a content type.`
+    providerSteps
+      ? field(providerSteps, "webhook-setup-steps")
+      : `Find where ${source} lets you add a webhook. Prefer its CLI or API when you have access; otherwise tell the user exactly where to go in its dashboard. Use the webhook URL above as the destination, and choose JSON if ${source} asks for a content type.`
   );
 
   return lines.join("\n");
 }
 
-function secretStep(endpoint: WebhookSetupPromptEndpoint, asymmetric: boolean): string {
-  const source = endpoint.source;
+function secretStep(
+  endpoint: WebhookSetupPromptEndpoint,
+  source: string,
+  asymmetric: boolean,
+  capturesSecret: boolean
+): string {
+  // The provider sends the secret to the URL itself, and the endpoint shows it until it is replaced;
+  // storing it again would hide the token the user still has to paste back into the provider.
+  if (capturesSecret) {
+    return endpoint.hasSigningSecret
+      ? `Don't call \`set_webhook_secret\`. When ${source} sends its verification token, the endpoint stores it as the signing secret and shows it in the Connect section of the endpoint page above; ask the user to paste it into ${source} to verify the subscription. If no token is shown there, the existing subscription is already verified or its secret was set by hand.`
+      : `Don't store a secret. When the webhook is created, ${source} sends a verification token to the URL and the endpoint stores it as its signing secret. Then ask the user to copy the token from the Connect section of the endpoint page above and paste it into ${source} to verify the subscription. Don't call \`set_webhook_secret\` for it.`;
+  }
+
   const replacing = endpoint.hasSigningSecret
-    ? ` ${asymmetric ? "A public key" : "A secret"} is already set; replacing it breaks deliveries until ${source} uses the new one, so only replace it when you're creating or updating the webhook in ${source}.`
+    ? ` ${asymmetric ? "A public key" : "A secret"} is already set; only replace it when you're creating or updating the webhook in ${source}, and pass \`previousSecretTtlSeconds\` (for example 3600) so deliveries signed with the old one keep verifying until ${source} uses the new one.`
     : "";
 
   if (asymmetric) {

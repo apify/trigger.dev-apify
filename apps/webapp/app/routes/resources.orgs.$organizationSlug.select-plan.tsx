@@ -1,4 +1,4 @@
-import { CheckIcon, XMarkIcon } from "@heroicons/react/20/solid";
+import { CheckIcon, CreditCardIcon, XMarkIcon } from "@heroicons/react/20/solid";
 import { ArrowDownCircleIcon, ArrowUpCircleIcon } from "@heroicons/react/24/outline";
 import { Form, useLocation, useNavigation } from "@remix-run/react";
 import { uiComponent } from "@team-plain/ui-components";
@@ -15,7 +15,9 @@ import React, { useEffect, useState } from "react";
 import { z } from "zod";
 import { DefinitionTip } from "~/components/DefinitionTooltip";
 import { Feedback } from "~/components/Feedback";
-import { Button } from "~/components/primitives/Buttons";
+import { Callout } from "~/components/primitives/Callout";
+import { useFeatureFlags } from "~/hooks/useFeatureFlags";
+import { Button, LinkButton } from "~/components/primitives/Buttons";
 import { CheckboxWithLabel } from "~/components/primitives/Checkbox";
 import { DateTime } from "~/components/primitives/DateTime";
 import {
@@ -23,6 +25,7 @@ import {
   DialogContent,
   DialogFooter,
   DialogHeader,
+  DialogTitle,
   DialogTrigger,
 } from "~/components/primitives/Dialog";
 import { Header2 } from "~/components/primitives/Headers";
@@ -35,9 +38,12 @@ import { redirectWithErrorMessage } from "~/models/message.server";
 import { resolveOrgIdFromSlug } from "~/models/organization.server";
 import { logger } from "~/services/logger.server";
 import { applyPromoCode, bustPromoCreditsCache, setPlan } from "~/services/platform.v3.server";
+import { routeFreePlanToCardStep } from "~/services/freeCardStep.server";
 import { clearPromoCodeCookie, getPromoCodeFromCookie } from "~/services/promoCode.server";
 import { dashboardAction } from "~/services/routeBuilders/dashboardBuilder";
 import { engine } from "~/v3/runEngine.server";
+import { freeCardStepPath } from "~/components/billing/freeCardStepPath";
+import { planButton, type ScheduledPlan } from "~/components/billing/freePlanLabel";
 import { cn } from "~/utils/cn";
 import { sendToPlain } from "~/utils/plain.server";
 import { formatCurrency } from "~/utils/numberFormatter";
@@ -187,9 +193,12 @@ export const action = dashboardAction(
       },
     });
 
-    return result;
+    if (form.type !== "free") return result;
+    return routeFreePlanToCardStep(result, organization);
   }
 );
+
+const HIPAA_ADD_ON_PRICE = "$500/month";
 
 const pricingDefinitions = {
   usage: {
@@ -277,6 +286,12 @@ type PricingPlansProps = {
   organizationSlug: string;
   hasPromotedPlan: boolean;
   periodEnd: Date;
+  /** A Free org whose deploys wait on a verified card: its column asks for the card. */
+  awaitsCardVerification?: boolean;
+  /** A downgrade waiting for the next 1st; the org keeps its plan until then. */
+  scheduledPlan?: ScheduledPlan;
+  /** When a downgrade picked now would start, for an org whose downgrades wait for the 1st. */
+  downgradesAt?: Date;
 };
 
 export function PricingPlans({
@@ -286,6 +301,9 @@ export function PricingPlans({
   organizationSlug,
   hasPromotedPlan,
   periodEnd,
+  awaitsCardVerification = false,
+  scheduledPlan,
+  downgradesAt,
 }: PricingPlansProps) {
   return (
     <div className="flex w-full flex-col">
@@ -295,18 +313,23 @@ export function PricingPlans({
           subscription={subscription}
           organizationSlug={organizationSlug}
           periodEnd={periodEnd}
+          awaitsCardVerification={awaitsCardVerification}
+          scheduledPlan={scheduledPlan}
         />
         <TierHobby
           plan={plans.hobby}
           organizationSlug={organizationSlug}
           subscription={subscription}
           isHighlighted={hasPromotedPlan}
+          scheduledPlan={scheduledPlan}
+          downgradesAt={downgradesAt}
         />
         <TierPro
           plan={plans.pro}
           organizationSlug={organizationSlug}
           subscription={subscription}
           concurrencyAddOnPricing={concurrencyAddOnPricing}
+          scheduledPlan={scheduledPlan}
         />
       </div>
       <div className="mt-3">
@@ -337,6 +360,24 @@ function shuffleArray<T>(items: readonly T[]): T[] {
   return shuffled;
 }
 
+// An org with a shared Slack support channel loses it some time after moving to a plan without Slack
+// support, so say when. Keyed on the plan's feature, not its name, so new plans need no change here.
+function SlackChannelNotice({ limits, className }: { limits: Limits; className: string }) {
+  const { hasSlackSupportChannel, hasSlackSupportAccess } = useFeatureFlags();
+  if (
+    limits.support === "slack" ||
+    hasSlackSupportChannel !== true ||
+    hasSlackSupportAccess !== true
+  )
+    return null;
+  return (
+    <Callout variant="warning" className={className}>
+      Your private Slack Connect channel with the Trigger.dev team will be archived 30 days after
+      your plan changes.
+    </Callout>
+  );
+}
+
 /** A stable id per reason, so ids don't move when the list order does. */
 function reasonId(reason: string) {
   return `reason-${reason.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
@@ -347,11 +388,15 @@ export function TierFree({
   subscription,
   organizationSlug,
   periodEnd,
+  awaitsCardVerification = false,
+  scheduledPlan,
 }: {
   plan: FreePlanDefinition;
   subscription?: SubscriptionResult;
   organizationSlug: string;
   periodEnd: Date;
+  awaitsCardVerification?: boolean;
+  scheduledPlan?: ScheduledPlan;
 }) {
   const location = useLocation();
   const navigation = useNavigation();
@@ -362,22 +407,23 @@ export function TierFree({
   // Randomised once per mount so list position doesn't bias which reasons get picked.
   const [shuffledReasons] = useState(() => shuffleArray(DOWNGRADE_REASONS));
 
+  // Keyed on the plan, not the object: the billing page revalidates while a change is applying.
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- This effect intentionally synchronizes route state after an external or lifecycle change.
     setIsDialogOpen(false);
-  }, [subscription]);
+  }, [subscription?.plan?.code, subscription?.canceledAt, scheduledPlan?.code]);
+
+  const button = planButton(plan, subscription, scheduledPlan);
 
   return (
     <TierContainer>
       <PricingHeader title={plan.title} cost={0} />
-      {subscription?.plan !== undefined &&
-      subscription.plan.type !== "free" &&
-      subscription.canceledAt === undefined ? (
+      {button.confirm === "downgrade" ? (
         <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen} key="cancel">
           <DialogTrigger asChild>
             <div className="my-6">
               <Button variant="secondary/large" fullWidth className="text-md font-medium">
-                {`Downgrade to ${plan.title}`}
+                {button.label}
               </Button>
             </div>
           </DialogTrigger>
@@ -394,6 +440,7 @@ export function TierFree({
                   <DateTime includeTime={false} date={new Date(periodEnd.getTime() + 86400000)} />.
                 </Paragraph>
               </div>
+              <SlackChannelNotice limits={plan.limits} className="mb-4" />
               <div>
                 <div className="mb-4">
                   <Header2 className="mb-1">Why are you thinking of downgrading?</Header2>
@@ -427,7 +474,11 @@ export function TierFree({
                 </div>
               </div>
               <DialogFooter className="mt-2">
-                <Button variant="secondary/medium" onClick={() => setIsDialogOpen(false)}>
+                <Button
+                  type="button"
+                  variant="secondary/medium"
+                  onClick={() => setIsDialogOpen(false)}
+                >
                   Dismiss
                 </Button>
                 <Button
@@ -442,6 +493,17 @@ export function TierFree({
             </Form>
           </DialogContent>
         </Dialog>
+      ) : awaitsCardVerification && subscription?.plan?.type === "free" ? (
+        <div className="my-6">
+          <LinkButton
+            variant="primary/large"
+            fullWidth
+            LeadingIcon={CreditCardIcon}
+            to={freeCardStepPath({ slug: organizationSlug }, "billing")}
+          >
+            Verify card
+          </LinkButton>
+        </div>
       ) : (
         <Form action={formAction} method="post" id="subscribe-verified" className="my-6">
           <input type="hidden" name="type" value="free" />
@@ -452,22 +514,12 @@ export function TierFree({
             form="subscribe-verified"
             fullWidth
             className="text-md font-medium"
-            disabled={
-              isLoading ||
-              subscription?.plan?.type === plan.type ||
-              subscription?.canceledAt !== undefined
-            }
+            disabled={isLoading || button.disabled}
             LeadingIcon={
               isLoading && navigation.formData?.get("planCode") === null ? Spinner : undefined
             }
           >
-            {subscription?.plan === undefined
-              ? "Select plan"
-              : subscription.plan.type === "free"
-                ? "Current plan"
-                : subscription.canceledAt !== undefined
-                  ? "Current plan"
-                  : "Select plan"}
+            {button.label}
           </Button>
         </Form>
       )}
@@ -510,11 +562,15 @@ export function TierHobby({
   organizationSlug,
   subscription,
   isHighlighted,
+  scheduledPlan,
+  downgradesAt,
 }: {
   plan: PaidPlanDefinition;
   organizationSlug: string;
   subscription?: SubscriptionResult;
   isHighlighted: boolean;
+  scheduledPlan?: ScheduledPlan;
+  downgradesAt?: Date;
 }) {
   const location = useLocation();
   const navigation = useNavigation();
@@ -522,10 +578,13 @@ export function TierHobby({
   const isLoading = navigation.formAction === formAction;
   const [isDialogOpen, setIsDialogOpen] = useState(false);
 
+  // Keyed on the plan, not the object: the billing page revalidates while a change is applying.
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- This effect intentionally synchronizes route state after an external or lifecycle change.
     setIsDialogOpen(false);
-  }, [subscription]);
+  }, [subscription?.plan?.code, subscription?.canceledAt, scheduledPlan?.code]);
+
+  const button = planButton(plan, subscription, scheduledPlan);
 
   return (
     <TierContainer isHighlighted={isHighlighted}>
@@ -534,14 +593,11 @@ export function TierHobby({
         <input type="hidden" name="type" value="paid" />
         <input type="hidden" name="planCode" value={plan.code} />
         <input type="hidden" name="callerPath" value={location.pathname} />
-        {subscription?.plan !== undefined &&
-        subscription.plan.type !== "free" &&
-        subscription.canceledAt === undefined &&
-        subscription.plan.code !== plan.code ? (
+        {button.confirm === "downgrade" ? (
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen} key="downgrade">
             <DialogTrigger asChild>
               <Button variant="secondary/large" fullWidth className="text-md font-medium">
-                {`Downgrade to ${plan.title}`}
+                {button.label}
               </Button>
             </DialogTrigger>
             <DialogContent className="sm:max-w-md">
@@ -551,12 +607,25 @@ export function TierHobby({
                   <ArrowDownCircleIcon className="size-12 text-blue-500" />
                 </span>
                 <Paragraph variant="base/bright" className="text-text-bright">
-                  By downgrading you will lose access to your current plan's features and your
-                  included credits will be reduced.
+                  {downgradesAt ? (
+                    <>
+                      You'll stay on {subscription?.plan?.title} until{" "}
+                      <DateTime includeTime={false} date={downgradesAt} timeZone="UTC" />, then move
+                      to {plan.title} with its features and included credits. The rest of this month
+                      isn't refunded.
+                    </>
+                  ) : (
+                    "By downgrading you will lose access to your current plan's features and your included credits will be reduced."
+                  )}
                 </Paragraph>
               </div>
+              <SlackChannelNotice limits={plan.limits} className="mb-2" />
               <DialogFooter>
-                <Button variant="secondary/medium" onClick={() => setIsDialogOpen(false)}>
+                <Button
+                  type="button"
+                  variant="secondary/medium"
+                  onClick={() => setIsDialogOpen(false)}
+                >
                   Dismiss
                 </Button>
                 <Button
@@ -570,27 +639,27 @@ export function TierHobby({
               </DialogFooter>
             </DialogContent>
           </Dialog>
+        ) : button.confirm === "upgrade" ? (
+          <UpgradeDialog
+            plan={plan}
+            formId="subscribe-hobby"
+            open={isDialogOpen}
+            onOpenChange={setIsDialogOpen}
+            isLoading={isLoading}
+            triggerVariant={isHighlighted ? "primary/large" : "secondary/large"}
+          />
         ) : (
           <Button
             variant={isHighlighted ? "primary/large" : "secondary/large"}
             fullWidth
             className="text-md font-medium"
             form="subscribe-hobby"
-            disabled={
-              isLoading ||
-              (subscription?.plan?.code === plan.code && subscription.canceledAt === undefined)
-            }
+            disabled={isLoading || button.disabled}
             LeadingIcon={
               isLoading && navigation.formData?.get("planCode") === plan.code ? Spinner : undefined
             }
           >
-            {subscription?.plan === undefined
-              ? "Select plan"
-              : subscription.plan.type === "free" || subscription.canceledAt !== undefined
-                ? `Upgrade to ${plan.title}`
-                : subscription.plan.code === plan.code
-                  ? "Current plan"
-                  : `Upgrade to ${plan.title}`}
+            {button.label}
           </Button>
         )}
       </Form>
@@ -633,7 +702,7 @@ export function TierHobby({
         <SupportLevel limits={plan.limits} />
         <Alerts limits={plan.limits} />
         <RealtimeConcurrency limits={plan.limits} />
-        <HIPAAAddOn>
+        <HIPAAAddOn price={HIPAA_ADD_ON_PRICE}>
           <Feedback
             defaultValue="hipaa"
             button={
@@ -651,11 +720,13 @@ export function TierPro({
   concurrencyAddOnPricing,
   organizationSlug,
   subscription,
+  scheduledPlan,
 }: {
   plan: PaidPlanDefinition;
   concurrencyAddOnPricing: AddOnPricing;
   organizationSlug: string;
   subscription?: SubscriptionResult;
+  scheduledPlan?: ScheduledPlan;
 }) {
   const location = useLocation();
   const navigation = useNavigation();
@@ -663,10 +734,13 @@ export function TierPro({
   const isLoading = navigation.formAction === formAction;
   const [isDialogOpen, setIsDialogOpen] = useState(false);
 
+  // Keyed on the plan, not the object: the billing page revalidates while a change is applying.
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- This effect intentionally synchronizes route state after an external or lifecycle change.
     setIsDialogOpen(false);
-  }, [subscription]);
+  }, [subscription?.plan?.code, subscription?.canceledAt, scheduledPlan?.code]);
+
+  const button = planButton(plan, subscription, scheduledPlan);
 
   return (
     <TierContainer>
@@ -676,65 +750,29 @@ export function TierPro({
           <input type="hidden" name="type" value="paid" />
           <input type="hidden" name="planCode" value={plan.code} />
           <input type="hidden" name="callerPath" value={location.pathname} />
-          {subscription?.plan !== undefined &&
-          subscription?.plan?.type === "paid" &&
-          subscription?.plan?.code !== plan.code &&
-          subscription.canceledAt === undefined ? (
-            <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen} key="upgrade">
-              <DialogTrigger asChild>
-                <Button variant="secondary/large" fullWidth className="text-md font-medium">
-                  {`Upgrade to ${plan.title}`}
-                </Button>
-              </DialogTrigger>
-              <DialogContent className="sm:max-w-md">
-                <DialogHeader>Upgrade plan</DialogHeader>
-                <div className="mb-2 mt-4 flex items-start gap-3">
-                  <span>
-                    <ArrowUpCircleIcon className="size-12 text-primary" />
-                  </span>
-                  <Paragraph variant="base/bright" className="text-text-bright">
-                    Upgrade to get instant access to all the Pro features. You will be charged the
-                    new plan price for the remainder of this month on a pro rata basis.
-                  </Paragraph>
-                </div>
-                <DialogFooter>
-                  <Button variant="secondary/medium" onClick={() => setIsDialogOpen(false)}>
-                    Dismiss
-                  </Button>
-                  <Button
-                    variant="primary/medium"
-                    disabled={isLoading}
-                    LeadingIcon={isLoading ? WhiteSpinnerIcon : undefined}
-                    form="subscribe-pro"
-                  >
-                    {`Upgrade to ${plan.title}`}
-                  </Button>
-                </DialogFooter>
-              </DialogContent>
-            </Dialog>
+          {button.confirm === "upgrade" ? (
+            <UpgradeDialog
+              plan={plan}
+              formId="subscribe-pro"
+              open={isDialogOpen}
+              onOpenChange={setIsDialogOpen}
+              isLoading={isLoading}
+              triggerVariant="secondary/large"
+            />
           ) : (
             <Button
               variant="secondary/large"
               fullWidth
               form="subscribe-pro"
               className="text-md font-medium"
-              disabled={
-                isLoading ||
-                (subscription?.plan?.code === plan.code && subscription.canceledAt === undefined)
-              }
+              disabled={isLoading || button.disabled}
               LeadingIcon={
                 isLoading && navigation.formData?.get("planCode") === plan.code
                   ? Spinner
                   : undefined
               }
             >
-              {subscription?.plan === undefined
-                ? "Select plan"
-                : subscription.plan.type === "free" || subscription.canceledAt !== undefined
-                  ? `Upgrade to ${plan.title}`
-                  : subscription.plan.code === plan.code
-                    ? "Current plan"
-                    : `Upgrade to ${plan.title}`}
+              {button.label}
             </Button>
           )}
         </div>
@@ -786,7 +824,7 @@ export function TierPro({
         <RealtimeConcurrency limits={plan.limits}>
           {pricingDefinitions.additionalRealtimeConnections.content}
         </RealtimeConcurrency>
-        <HIPAAAddOn>
+        <HIPAAAddOn price={HIPAA_ADD_ON_PRICE}>
           <Feedback
             defaultValue="hipaa"
             button={
@@ -796,6 +834,58 @@ export function TierPro({
         </HIPAAAddOn>
       </ul>
     </TierContainer>
+  );
+}
+
+function UpgradeDialog({
+  plan,
+  formId,
+  open,
+  onOpenChange,
+  isLoading,
+  triggerVariant,
+}: {
+  plan: PaidPlanDefinition;
+  formId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  isLoading: boolean;
+  triggerVariant: "primary/large" | "secondary/large";
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogTrigger asChild>
+        <Button variant={triggerVariant} fullWidth className="text-md font-medium">
+          {`Upgrade to ${plan.title}`}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="font-medium">{`Upgrade to ${plan.title}?`}</DialogTitle>
+        </DialogHeader>
+        <div className="mb-2 mt-4 flex items-start gap-3">
+          <span>
+            <ArrowUpCircleIcon className="size-12 text-primary" />
+          </span>
+          <Paragraph variant="base/bright" className="text-text-bright">
+            {`The ${plan.title} plan is $${plan.tierPrice}/month. You get its features straight away and pay for the rest of this month pro rata.`}
+          </Paragraph>
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="secondary/medium" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary/medium"
+            disabled={isLoading}
+            LeadingIcon={isLoading ? WhiteSpinnerIcon : undefined}
+            form={formId}
+          >
+            Confirm
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1177,9 +1267,11 @@ function QueryPeriod({ limits }: { limits: Limits }) {
 }
 
 function HIPAAAddOn({
+  price,
   children,
   checkedColor = "primary",
 }: {
+  price?: string;
   children?: React.ReactNode;
   checkedColor?: "primary" | "bright";
 }) {
@@ -1195,7 +1287,13 @@ function HIPAAAddOn({
           </DefinitionTip>{" "}
           add-on
         </div>
-        {children && <span className="text-xs text-text-dimmed">{children}</span>}
+        {(price || children) && (
+          <span className="text-xs text-text-dimmed">
+            {price}
+            {price && children && " · "}
+            {children}
+          </span>
+        )}
       </div>
     </FeatureItem>
   );

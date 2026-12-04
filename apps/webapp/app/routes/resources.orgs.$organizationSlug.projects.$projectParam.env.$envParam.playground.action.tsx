@@ -4,11 +4,17 @@ import { z } from "zod";
 import type { Prisma } from "@trigger.dev/database";
 import { SessionId } from "@trigger.dev/core/v3/isomorphic";
 import { prisma } from "~/db.server";
+import { deletePlaygroundConversation } from "~/models/playgroundConversation.server";
 import { findProjectBySlug } from "~/models/project.server";
 import { findEnvironmentBySlug } from "~/models/runtimeEnvironment.server";
 import { requireUserId } from "~/services/session.server";
 import { EnvironmentParamSchema } from "~/utils/pathBuilder";
 import { mintSessionToken } from "~/services/realtime/mintSessionToken.server";
+import {
+  isSafeSessionExternalId,
+  SESSION_EXTERNAL_ID_FOLD_ERROR,
+} from "~/services/realtime/sessionChannels.server";
+import { stripClientIngressFieldsFromBasePayload } from "~/services/realtime/sanitizeSessionInput.server";
 import { ensureRunForSession } from "~/services/realtime/sessionRunManager.server";
 import { runStore } from "~/v3/runStore.server";
 
@@ -95,6 +101,9 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       if (!chatId) {
         return json({ error: "chatId is required" }, { status: 400 });
       }
+      if (!isSafeSessionExternalId(chatId)) {
+        return json({ error: SESSION_EXTERNAL_ID_FOLD_ERROR }, { status: 400 });
+      }
 
       // Parse the optional initial payload — used as the basePayload
       // for the first run trigger. After session create, the agent
@@ -126,7 +135,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       ].slice(0, 10);
 
       const triggerConfig = {
-        basePayload: {
+        basePayload: stripClientIngressFieldsFromBasePayload({
           // The first run boots before the user's first message lands on
           // `.in/append`, so it sees `messages: []` and `trigger: "preload"`.
           // Mirrors the defaults in `chat.createStartSessionAction` —
@@ -137,7 +146,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
           ...payload,
           chatId,
           ...(parsedClientData ? { metadata: parsedClientData } : {}),
-        },
+        }),
         ...(machine ? { machine } : {}),
         tags,
         ...(maxAttempts ? { maxAttempts: parseInt(maxAttempts, 10) } : {}),
@@ -302,12 +311,10 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
         return json({ error: "deleteConversationId is required" }, { status: 400 });
       }
 
-      await prisma.playgroundConversation.deleteMany({
-        where: {
-          id: deleteConversationId,
-          runtimeEnvironmentId: environment.id,
-          userId,
-        },
+      await deletePlaygroundConversation({
+        id: deleteConversationId,
+        runtimeEnvironmentId: environment.id,
+        userId,
       });
 
       return json({ ok: true });

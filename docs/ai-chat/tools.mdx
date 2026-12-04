@@ -26,7 +26,7 @@ export const myChat = chat.agent({
   run: async ({ messages, tools, signal, streamText }) =>
     streamText({
       tools,
-      model: anthropic("claude-sonnet-4-5"),
+      model: anthropic("claude-sonnet-5-5"),
       messages,
       abortSignal: signal,
       stopWhen: stepCountIs(15),
@@ -47,7 +47,7 @@ There are three places a tool set shows up. Declare once, reuse:
 | --- | --- |
 | `chat.agent({ tools })` | Re-applies `toModelOutput` on prior-turn history; hands the set back typed on the `run()` payload. |
 | `streamText({ tools })` on the `run` argument's `streamText` | What the model actually calls. Detects which calls need [HITL approval](/ai-chat/patterns/human-in-the-loop) (`needsApproval`) and merges the auto-injected [skill](/ai-chat/patterns/skills) tools on top. Naming `tools` replaces the config set for that call, so you can narrow it; omitting `tools` falls back to the config set. |
-| `chat.toStreamTextOptions({ tools })` | The same job by hand, for a [custom agent](#manual-turn-loops-chatcustomagent), which has no `run` argument. |
+| `chat.toStreamTextOptions({ tools })` | The same job by hand, for a [custom agent](#manual-turn-loops-chat-customagent), which has no `run` argument. |
 
 The canonical pattern: declare `tools` on the config, read them back from the `run()` payload, and pass that set to the `streamText` the payload also carries.
 
@@ -77,7 +77,7 @@ const tools = {
     // The model should see an image part, not base64 bytes:
     toModelOutput: ({ output }) => ({
       type: "content",
-      value: [{ type: "media", mediaType: "image/png", data: output.base64 }],
+      value: [{ type: "file", mediaType: "image/png", data: { type: "data", data: output.base64 } }],
     }),
   }),
 };
@@ -88,7 +88,7 @@ export const chartChat = chat.agent({
   run: async ({ messages, tools, signal, streamText }) =>
     streamText({
       tools,
-      model: anthropic("claude-sonnet-4-5"),
+      model: anthropic("claude-sonnet-5-5"),
       messages,
       abortSignal: signal,
       stopWhen: stepCountIs(15),
@@ -112,13 +112,17 @@ export const myChat = chat
     run: async ({ messages, tools, signal, streamText }) =>
       streamText({
         tools,
-        model: anthropic("claude-sonnet-4-5"),
+        model: anthropic("claude-sonnet-5-5"),
         messages,
         abortSignal: signal,
         stopWhen: stepCountIs(15),
       }),
   });
 ```
+
+<Note>
+  Claude 5.5 models bind each thinking block to the tool set it was produced with. Adding or removing a tool partway through a chat can make Anthropic reject the earlier thinking blocks with a 400, so keep a chat's tool set stable once it starts (for example, decide `plan`-based tools on the first turn).
+</Note>
 
 The function receives a `ResolveToolsEvent` and runs once per turn (after `clientData` is parsed):
 
@@ -140,7 +144,7 @@ run: async ({ messages, tools, signal, streamText }) => {
   // `tools` is typed as your tool set, not a broad `ToolSet`
   return streamText({
     tools,
-    model: anthropic("claude-sonnet-4-5"),
+    model: anthropic("claude-sonnet-5-5"),
     messages,
     abortSignal: signal,
   });
@@ -181,7 +185,7 @@ const messages = await convertToModelMessages(uiMessages, {
   ignoreIncompleteToolCalls: true,
 });
 
-return streamText({ model: anthropic("claude-sonnet-4-5"), messages, tools });
+return streamText({ model: anthropic("claude-sonnet-5-5"), messages, tools });
 ```
 
 ## Learn more

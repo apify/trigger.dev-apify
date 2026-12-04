@@ -7,6 +7,7 @@ import type {
   FinalizeDeploymentRequestBody,
   ImportEnvironmentVariablesRequestBody,
   InitializeDeploymentRequestBody,
+  SetSecretProxyVariableRequestBody,
   StartDeploymentIndexingRequestBody,
   TriggerTaskRequestBody,
   UpsertBranchRequestBody,
@@ -15,6 +16,7 @@ import type {
   CreateOrgRequestBody,
   CreateProjectRequestBody,
   GetJWTRequestBody,
+  CreateAuthorizationCodeRequest,
 } from "@trigger.dev/core/v3";
 import {
   ActivateFreePlanResponseBody,
@@ -120,6 +122,99 @@ const RenameProjectResponseBody = z.object({
   name: z.string(),
 });
 
+const AlertCapabilityParamSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  unit: z.string().optional(),
+  default: z.number(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+});
+
+const AlertCapabilitySchema = z
+  .object({
+    key: z.string(),
+    area: z.string(),
+    signal: z.string(),
+    title: z.string(),
+    unit: z.string().optional(),
+    allowedKinds: z.array(z.string()),
+    allowedScopes: z.array(z.string()),
+    curated: z.boolean(),
+    binding: z.object({ params: z.array(AlertCapabilityParamSchema).optional() }).optional(),
+  })
+  .transform(({ binding, ...capability }) => ({ ...capability, params: binding?.params }));
+
+export const ListAlertCapabilitiesResponseBody = z.object({
+  capabilities: z.array(AlertCapabilitySchema),
+});
+
+export const AlertSchema = z.object({
+  id: z.string(),
+  environmentId: z.string(),
+  capabilityKey: z.string(),
+  params: z.record(z.string(), z.unknown()),
+  condition: z.record(z.string(), z.unknown()),
+  lifecycle: z.enum(["active", "completed", "expired", "stopped"]),
+  attention: z.enum(["clear", "needs_attention"]),
+  name: z.string().nullable(),
+  notifiers: z.array(z.record(z.string(), z.unknown())),
+  createdAt: z.coerce.date(),
+  updatedAt: z.coerce.date(),
+});
+
+const AlertEventSchema = z.object({
+  id: z.string(),
+  alertId: z.string(),
+  type: z.string(),
+  at: z.coerce.date(),
+  facts: z.record(z.string(), z.unknown()),
+});
+
+const ListAlertsResponseBody = z.object({
+  alerts: z.array(AlertSchema),
+});
+
+const CreateAlertResponseBody = z.object({
+  alert: AlertSchema,
+});
+
+const GetAlertResponseBody = z.object({
+  alert: AlertSchema,
+  environmentType: z.string().optional(),
+  events: z.array(AlertEventSchema),
+});
+
+const AlertActionResponseBody = z.object({
+  alert: AlertSchema,
+  event: AlertEventSchema,
+});
+
+export type CreateMonitoringAlertRequestBody = {
+  capabilityKey: string;
+  environment: "dev" | "staging" | "prod" | "preview";
+  branch?: string;
+  params: Record<string, unknown>;
+  condition: Record<string, unknown>;
+  behavior: { expiresAt?: string };
+  notifiers: Array<Record<string, unknown>>;
+  name?: string;
+  query?: string;
+  signal?: { mode: "threshold" | "absence" | "match"; measure?: string };
+};
+
+const RunProjectResponse = z.object({
+  projectRef: z.string().regex(/^proj_[A-Za-z0-9_]+$/),
+  environment: z.enum(["dev", "staging", "prod", "preview"]),
+  branch: z
+    .string()
+    .max(255)
+    .regex(/^[^\x00-\x1f\x7f]*$/)
+    .optional(),
+});
+
+export type RunProject = z.output<typeof RunProjectResponse>;
+
 export class CliApiClient {
   private engineURL: string;
   private source: "cli" | "mcp";
@@ -136,26 +231,32 @@ export class CliApiClient {
     this.source = options?.source ?? "cli";
   }
 
-  async createAuthorizationCode() {
+  async createAuthorizationCode(body: CreateAuthorizationCodeRequest) {
     return wrapZodFetch(
       CreateAuthorizationCodeResponseSchema,
       `${this.apiURL}/api/v1/authorization-code`,
       {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       }
     );
   }
 
-  async getPersonalAccessToken(authorizationCode: string) {
+  async getPersonalAccessToken(
+    authorizationCode: string,
+    proof?: { codeVerifier?: string; approvalCode?: string }
+  ) {
     return wrapZodFetch(GetPersonalAccessTokenResponseSchema, `${this.apiURL}/api/v1/token`, {
       method: "POST",
       body: JSON.stringify({
         authorizationCode,
+        ...proof,
       }),
     });
   }
 
-  async whoAmI(projectRef?: string) {
+  async whoAmI(projectRef?: string, signal?: AbortSignal) {
     if (!this.accessToken) {
       throw new Error("whoAmI: No access token");
     }
@@ -166,12 +267,18 @@ export class CliApiClient {
       url.searchParams.append("projectRef", projectRef);
     }
 
-    return wrapZodFetch(WhoAmIResponseSchema, url.href, {
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        "Content-Type": "application/json",
+    return wrapZodFetch(
+      WhoAmIResponseSchema,
+      url.href,
+      {
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        signal,
       },
-    });
+      signal ? { retry: { maxAttempts: 1 } } : undefined
+    );
   }
 
   async retrieveExternals() {
@@ -368,6 +475,23 @@ export class CliApiClient {
     );
   }
 
+  /** The project and environment of a run, or undefined on any failure or an unknown run. */
+  async getRunProject(runId: string): Promise<RunProject | undefined> {
+    if (!this.accessToken) return undefined;
+
+    try {
+      const response = await fetch(
+        `${this.apiURL}/api/v1/runs/${encodeURIComponent(runId)}/project`,
+        { headers: this.getHeaders(), signal: AbortSignal.timeout(3000) }
+      );
+      if (!response.ok) return undefined;
+      const parsed = RunProjectResponse.safeParse(await response.json());
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async getDevStatus(projectRef: string) {
     if (!this.accessToken) {
       throw new Error("getDevStatus: No access token");
@@ -550,6 +674,31 @@ export class CliApiClient {
         headers: this.getHeaders(),
         body: JSON.stringify(params),
       }
+    );
+  }
+
+  /** Needs a personal access token: the API refuses environment API keys for this. */
+  async setSecretProxyVariable(
+    projectRef: string,
+    slug: string,
+    name: string,
+    body: SetSecretProxyVariableRequestBody
+  ) {
+    if (!this.accessToken) {
+      throw new Error("setSecretProxyVariable: No access token");
+    }
+
+    return wrapZodFetch(
+      EnvironmentVariableResponseBody,
+      `${this.apiURL}/api/v1/projects/${projectRef}/envvars/${slug}/${encodeURIComponent(
+        name
+      )}/secret-proxy`,
+      {
+        method: "PUT",
+        headers: this.getHeaders(),
+        body: JSON.stringify(body),
+      },
+      { retry: { maxAttempts: 1 } }
     );
   }
 
@@ -1091,6 +1240,110 @@ export class CliApiClient {
     );
   }
 
+  async listAlertCapabilities(projectRef: string, area?: string) {
+    if (!this.accessToken) {
+      throw new Error("listAlertCapabilities: No access token");
+    }
+
+    const url = new URL(
+      `/api/v1/projects/${projectRef}/monitoring-alert-capabilities`,
+      this.apiURL
+    );
+    if (area) {
+      url.searchParams.set("area", area);
+    }
+
+    return wrapZodFetch(ListAlertCapabilitiesResponseBody, url.href, {
+      headers: this.getHeaders(),
+    });
+  }
+
+  async listAlerts(
+    projectRef: string,
+    params: {
+      environment: "dev" | "staging" | "prod" | "preview";
+      branch?: string;
+      lifecycle?: string;
+      attention?: string;
+    }
+  ) {
+    if (!this.accessToken) {
+      throw new Error("listAlerts: No access token");
+    }
+
+    const url = new URL(`/api/v1/projects/${projectRef}/monitoring-alerts`, this.apiURL);
+    url.searchParams.set("environment", params.environment);
+    if (params.branch) url.searchParams.set("branch", params.branch);
+    if (params.lifecycle) url.searchParams.set("lifecycle", params.lifecycle);
+    if (params.attention) url.searchParams.set("attention", params.attention);
+
+    return wrapZodFetch(ListAlertsResponseBody, url.href, {
+      headers: this.getHeaders(),
+    });
+  }
+
+  async createAlert(projectRef: string, body: CreateMonitoringAlertRequestBody) {
+    if (!this.accessToken) {
+      throw new Error("createAlert: No access token");
+    }
+
+    return wrapZodFetch(
+      CreateAlertResponseBody,
+      `${this.apiURL}/api/v1/projects/${projectRef}/monitoring-alerts`,
+      {
+        method: "POST",
+        headers: this.getHeaders(),
+        body: JSON.stringify(body),
+      }
+    );
+  }
+
+  async analyzeAlertQuery(projectRef: string, query: string) {
+    if (!this.accessToken) {
+      throw new Error("analyzeAlertQuery: No access token");
+    }
+
+    return wrapZodFetch(
+      z.object({ analysis: z.record(z.string(), z.unknown()) }),
+      `${this.apiURL}/api/v1/projects/${projectRef}/monitoring-alerts/analyze-query`,
+      {
+        method: "POST",
+        headers: this.getHeaders(),
+        body: JSON.stringify({ query }),
+      }
+    );
+  }
+
+  async getAlert(projectRef: string, alertId: string) {
+    if (!this.accessToken) {
+      throw new Error("getAlert: No access token");
+    }
+
+    return wrapZodFetch(
+      GetAlertResponseBody,
+      `${this.apiURL}/api/v1/projects/${projectRef}/monitoring-alerts/${alertId}`,
+      {
+        headers: this.getHeaders(),
+      }
+    );
+  }
+
+  async resolveAlert(projectRef: string, alertId: string) {
+    if (!this.accessToken) {
+      throw new Error("resolveAlert: No access token");
+    }
+
+    return wrapZodFetch(
+      AlertActionResponseBody,
+      `${this.apiURL}/api/v1/projects/${projectRef}/monitoring-alerts/${alertId}`,
+      {
+        method: "POST",
+        headers: this.getHeaders(),
+        body: JSON.stringify({ action: "resolve" }),
+      }
+    );
+  }
+
   private setEngineURL(engineURL: string) {
     this.engineURL = engineURL.replace(/\/$/, "");
   }
@@ -1105,7 +1358,7 @@ export class CliApiClient {
     };
   }
 
-  private getBranchHeader(): Record<string, string> {
+  getBranchHeader(): Record<string, string> {
     return this.branch ? { "x-trigger-branch": this.branch } : {};
   }
 }

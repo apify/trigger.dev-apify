@@ -1,7 +1,5 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AnyRunShape } from "@trigger.dev/core/v3";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { toolsMetadata } from "../config.js";
 import {
   formatRun,
@@ -9,46 +7,91 @@ import {
   formatRunShape,
   formatRunTrace,
   formatSpanDetail,
+  RUN_DETAILS_RESULT_CHARS,
+  traceLinesPage,
 } from "../formatters.js";
 import {
   CommonRunsInput,
   GetRunDetailsInput,
   GetSpanDetailsInput,
   ListRunsInput,
+  ReplayRunInput,
   WaitForRunInput,
 } from "../schemas.js";
+import type { McpContext } from "../context.js";
+import { echo, fenceUntrusted, formatStatus } from "../untrusted.js";
 import { respondWithError, toolHandler } from "../utils.js";
 
-// Cache formatted traces in temp files keyed by runId.
-// Each entry stores the file path and total line count.
-const traceCache = new Map<string, { filePath: string; totalLines: number; expiresAt: number }>();
-const TRACE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_TRACE_PAGE_LINES = 2_000;
+const RESULT_MARGIN_CHARS = 1_000;
+const MIN_PAGE_CHARS = 300;
 
-function getTraceCacheDir(): string {
-  const dir = path.join(os.tmpdir(), "trigger-mcp-traces");
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return dir;
+/** A json code block whose fence is longer than any backtick run inside the JSON. */
+function jsonBlock(value: unknown): string {
+  const json = JSON.stringify(value);
+  const longest = Math.max(0, ...(json.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}json\n${json}\n${fence}`;
 }
 
-/** Read a page of lines from a file. Returns the lines and whether there are more. */
+type ReadRunInput = {
+  runId: string;
+  projectRef?: string;
+  configPath?: string;
+  environment?: "dev" | "staging" | "prod" | "preview";
+  branch?: string;
+};
+
+const DEV_ONLY_MESSAGE = (environment: string) =>
+  `This MCP server is only available for the dev environment. You tried to access the ${environment} environment. Remove the --dev-only flag to access other environments.`;
+
+type ReadTarget =
+  | { ok: false; error: CallToolResult }
+  | {
+      ok: true;
+      projectRef: string;
+      environment: NonNullable<ReadRunInput["environment"]>;
+      branch: string | undefined;
+      notes: string[];
+    };
+
+/** Project, environment and branch for a read tool; the run id fills in what the call left out. */
+async function resolveReadTarget(ctx: McpContext, input: ReadRunInput): Promise<ReadTarget> {
+  if (ctx.options.devOnly && input.environment && input.environment !== "dev") {
+    return { ok: false, error: respondWithError(DEV_ONLY_MESSAGE(input.environment)) };
+  }
+
+  const found = await ctx.getRunTarget(input);
+  const environment = input.environment ?? found?.environment ?? "dev";
+  const projectRef =
+    found?.projectRef ??
+    (await ctx.getProjectRef({ projectRef: input.projectRef, cwd: input.configPath }));
+
+  const notes: string[] = [];
+  if (found?.projectRef)
+    notes.push(`Project: ${echo(projectRef, "project-ref")} (found from the run ID)`);
+  if (found?.environment) notes.push(`Environment: ${environment} (found from the run ID)`);
+  if (found?.branch)
+    notes.push(`Branch: ${echo(found.branch, "branch-name")} (found from the run ID)`);
+
+  return { ok: true, projectRef, environment, branch: input.branch ?? found?.branch, notes };
+}
+
+/** Read a page of lines within the line and character budgets. Returns the lines and whether there are more. */
 function readLinesPage(
-  filePath: string,
+  allLines: string[],
   offset: number,
   limit: number,
-  totalLines: number
-): { lines: string[]; hasMore: boolean; nextCursor: string | null } {
-  const content = fs.readFileSync(filePath, "utf-8");
-  const allLines = content.split("\n");
-  const pageLines = allLines.slice(offset, offset + limit);
-  const end = offset + limit;
-  const hasMore = end < totalLines;
+  maxChars: number
+): { lines: string[]; hasMore: boolean; nextCursor: string | null; cutBySize: boolean } {
+  const { lines, end, cutBySize } = traceLinesPage(allLines, offset, limit, maxChars);
+  const hasMore = end < allLines.length;
 
   return {
-    lines: pageLines,
+    lines,
     hasMore,
     nextCursor: hasMore ? String(end) : null,
+    cutBySize,
   };
 }
 
@@ -60,42 +103,42 @@ export const getRunDetailsTool = {
   handler: toolHandler(GetRunDetailsInput.shape, async (input, { ctx }) => {
     ctx.logger?.log("calling get_run_details", { input });
 
-    if (ctx.options.devOnly && input.environment !== "dev") {
-      return respondWithError(
-        `This MCP server is only available for the dev environment. You tried to access the ${input.environment} environment. Remove the --dev-only flag to access other environments.`
-      );
+    if (input.cursor && !/^\d+$/.test(input.cursor)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text" as const,
+            text: `The cursor is not valid for run ${echo(input.runId, "run-id")}. Call get_run_details without a cursor to start from the first page.`,
+          },
+        ],
+      };
     }
 
-    const projectRef = await ctx.getProjectRef({
-      projectRef: input.projectRef,
-      cwd: input.configPath,
-    });
+    const target = await resolveReadTarget(ctx, input);
+    if (!target.ok) return target.error;
+    const { projectRef, environment, branch, notes } = target;
+
+    // A profile switch during the awaits below replaces ctx.traceCache; then skip the cache.
+    const traceCache = ctx.traceCache;
 
     const apiClient = await ctx.getApiClient({
       projectRef,
-      environment: input.environment,
+      environment,
       scopes: [`read:runs:${input.runId}`],
-      branch: input.branch,
+      branch,
     });
 
-    const limit = input.maxTraceLines;
+    const limit = Math.min(Math.max(input.maxTraceLines, 1), MAX_TRACE_PAGE_LINES);
     const offset = input.cursor ? parseInt(input.cursor, 10) : 0;
 
-    // Check if we have a cached trace file for this run
-    let cached = traceCache.get(input.runId);
-    if (cached && Date.now() >= cached.expiresAt) {
-      // Expired — clean up
-      try {
-        fs.unlinkSync(cached.filePath);
-      } catch {}
-      traceCache.delete(input.runId);
-      cached = undefined;
-    }
+    const cacheKey = JSON.stringify([projectRef, environment, branch, input.runId]);
+    let fullTrace = ctx.traceCache === traceCache ? traceCache.read(cacheKey) : undefined;
 
     let formattedRun: string | undefined;
     let runUrl: string | undefined;
 
-    if (!cached) {
+    if (fullTrace === undefined) {
       // Fetch and cache the full trace
       const [runResult, traceResult] = await Promise.all([
         apiClient.retrieveRun(input.runId),
@@ -105,40 +148,12 @@ export const getRunDetailsTool = {
       formattedRun = formatRun(runResult);
       runUrl = await ctx.getDashboardUrl(`/projects/v3/${projectRef}/runs/${runResult.id}`);
 
-      // Format the full trace (no line limit — we're writing to a file)
-      const fullTrace = formatRunTrace(traceResult.trace, Infinity);
-      const traceLines = fullTrace.split("\n");
-
-      // Write to temp file
-      const filePath = path.join(getTraceCacheDir(), `${input.runId}.txt`);
-      fs.writeFileSync(filePath, fullTrace, "utf-8");
-
-      // Only cache runs in terminal states — active runs need fresh traces
-      const terminalStatuses = new Set([
-        "COMPLETED",
-        "CANCELED",
-        "FAILED",
-        "CRASHED",
-        "SYSTEM_FAILURE",
-        "EXPIRED",
-        "TIMED_OUT",
-      ]);
-
-      cached = {
-        filePath,
-        totalLines: traceLines.length,
-        expiresAt: Date.now() + TRACE_CACHE_TTL_MS,
-      };
-
-      if (terminalStatuses.has(runResult.status)) {
-        traceCache.set(input.runId, cached);
-      }
+      // Format the full trace (no line limit — pages are cut below)
+      fullTrace = formatRunTrace(traceResult.trace);
+      traceCache.store(cacheKey, runResult.status, fullTrace);
     }
 
-    // Read the requested page
-    const page = readLinesPage(cached.filePath, offset, limit, cached.totalLines);
-
-    const content: string[] = [];
+    const content: string[] = [...notes];
 
     // Only include run details on the first page
     if (offset === 0) {
@@ -154,16 +169,48 @@ export const getRunDetailsTool = {
       content.push("");
     }
 
-    content.push(
-      `## Run Trace (lines ${offset + 1}-${offset + page.lines.length} of ${cached.totalLines})`
-    );
-    content.push(page.lines.join("\n"));
+    const traceLines = fullTrace.split("\n");
+    const moreTrace = (cursor: string, cutBySize: boolean) =>
+      [
+        "",
+        `**More trace available.**${cutBySize ? " This page stopped at the size limit." : ""} Call \`get_run_details\` again with these arguments to see the next page:`,
+        "",
+        jsonBlock({
+          runId: input.runId,
+          cursor,
+          projectRef: input.projectRef,
+          configPath: input.configPath,
+          environment: input.environment,
+          branch: input.branch,
+          maxTraceLines: input.maxTraceLines,
+        }),
+      ].join("\n");
+    // Reserve the hint only when the rest does not fit.
+    // Its cursor has at most as many digits as the line count.
+    const room = RUN_DETAILS_RESULT_CHARS - RESULT_MARGIN_CHARS - content.join("\n").length;
+    const budget = room - moreTrace(String(traceLines.length), true).length;
+    const whole = readLinesPage(traceLines, offset, limit, room);
+    const fitsWhole = room >= MIN_PAGE_CHARS && !whole.hasMore && !whole.cutBySize;
 
-    if (page.hasMore) {
-      content.push("");
+    if (!fitsWhole && budget < MIN_PAGE_CHARS) {
+      content.push(`## Run Trace (${traceLines.length} lines)`);
       content.push(
-        `**More trace available.** Call \`get_run_details\` again with \`cursor: "${page.nextCursor}"\` and \`runId: "${input.runId}"\` to see the next page.`
+        "The arguments of this call leave no room for trace lines within the size limit. Call get_run_details again with shorter arguments."
       );
+    } else {
+      const page = fitsWhole ? whole : readLinesPage(traceLines, offset, limit, budget);
+
+      content.push(
+        `## Run Trace (lines ${offset + 1}-${offset + page.lines.length} of ${traceLines.length})`
+      );
+      content.push(fenceUntrusted(page.lines.join("\n"), "run-trace"));
+
+      if (page.nextCursor !== null) {
+        content.push(moreTrace(page.nextCursor, page.cutBySize));
+      } else if (page.cutBySize) {
+        content.push("");
+        content.push("This page stopped at the size limit.");
+      }
     }
 
     if (runUrl && offset === 0) {
@@ -190,22 +237,15 @@ export const getSpanDetailsTool = {
   handler: toolHandler(GetSpanDetailsInput.shape, async (input, { ctx }) => {
     ctx.logger?.log("calling get_span_details", { input });
 
-    if (ctx.options.devOnly && input.environment !== "dev") {
-      return respondWithError(
-        `This MCP server is only available for the dev environment. You tried to access the ${input.environment} environment. Remove the --dev-only flag to access other environments.`
-      );
-    }
-
-    const projectRef = await ctx.getProjectRef({
-      projectRef: input.projectRef,
-      cwd: input.configPath,
-    });
+    const target = await resolveReadTarget(ctx, input);
+    if (!target.ok) return target.error;
+    const { projectRef, environment, branch, notes } = target;
 
     const apiClient = await ctx.getApiClient({
       projectRef,
-      environment: input.environment,
+      environment,
       scopes: [`read:runs:${input.runId}`],
-      branch: input.branch,
+      branch,
     });
 
     const spanDetail = await apiClient.retrieveSpan(input.runId, input.spanId);
@@ -213,7 +253,7 @@ export const getSpanDetailsTool = {
 
     const runUrl = await ctx.getDashboardUrl(`/projects/v3/${projectRef}/runs/${input.runId}`);
 
-    const content = [formatted];
+    const content = [...notes, formatted];
     if (runUrl) {
       content.push("");
       content.push(`[View run in dashboard](${runUrl})`);
@@ -233,22 +273,15 @@ export const waitForRunToCompleteTool = {
   handler: toolHandler(WaitForRunInput.shape, async (input, { ctx, signal }) => {
     ctx.logger?.log("calling wait_for_run_to_complete", { input });
 
-    if (ctx.options.devOnly && input.environment !== "dev") {
-      return respondWithError(
-        `This MCP server is only available for the dev environment. You tried to access the ${input.environment} environment. Remove the --dev-only flag to access other environments.`
-      );
-    }
-
-    const projectRef = await ctx.getProjectRef({
-      projectRef: input.projectRef,
-      cwd: input.configPath,
-    });
+    const target = await resolveReadTarget(ctx, input);
+    if (!target.ok) return target.error;
+    const { projectRef, environment, branch, notes } = target;
 
     const apiClient = await ctx.getApiClient({
       projectRef,
-      environment: input.environment,
+      environment,
       scopes: [`read:runs:${input.runId}`],
-      branch: input.branch,
+      branch,
     });
 
     const timeoutMs = input.timeoutInSeconds * 1000;
@@ -285,9 +318,11 @@ export const waitForRunToCompleteTool = {
       return respondWithError("Run not found");
     }
 
-    const prefix = timedOut
-      ? `Timed out after ${input.timeoutInSeconds}s. Returning current run state:\n\n`
-      : "";
+    const prefix =
+      notes.map((note) => `${note}\n`).join("") +
+      (timedOut
+        ? `Timed out after ${input.timeoutInSeconds}s. Returning current run state:\n\n`
+        : "");
 
     return {
       content: [{ type: "text", text: prefix + formatRunShape(run) }],
@@ -331,8 +366,77 @@ export const cancelRunTool = {
 
     const content = [
       `Run ${retrieveResult.id} canceled.`,
-      `Status: ${retrieveResult.status}`,
-      `Task: ${retrieveResult.taskIdentifier}`,
+      `Status: ${formatStatus(retrieveResult.status)}`,
+      `Task: ${fenceUntrusted(retrieveResult.taskIdentifier, "run-task")}`,
+      `[View in dashboard](${runUrl})`,
+    ];
+
+    return {
+      content: [{ type: "text", text: content.join("\n") }],
+    };
+  }),
+};
+
+export const replayRunTool = {
+  name: toolsMetadata.replay_run.name,
+  title: toolsMetadata.replay_run.title,
+  description: toolsMetadata.replay_run.description,
+  inputSchema: ReplayRunInput.shape,
+  handler: toolHandler(ReplayRunInput.shape, async (input, { ctx }) => {
+    ctx.logger?.log("calling replay_run", { input });
+
+    if (ctx.options.devOnly && input.environment !== "dev") {
+      return respondWithError(
+        `This MCP server is only available for the dev environment. You tried to access the ${input.environment} environment. Remove the --dev-only flag to access other environments.`
+      );
+    }
+
+    const projectRef = await ctx.getProjectRef({
+      projectRef: input.projectRef,
+      cwd: input.configPath,
+    });
+
+    const readClient = await ctx.getApiClient({
+      projectRef,
+      environment: input.environment,
+      scopes: [`read:runs:${input.runId}`],
+      branch: input.branch,
+    });
+
+    const run = await readClient.retrieveRun(input.runId);
+
+    const apiClient = await ctx.getApiClient({
+      projectRef,
+      environment: input.environment,
+      scopes: [
+        `read:runs:${input.runId}`,
+        `write:runs:${input.runId}`,
+        `trigger:tasks:${run.taskIdentifier}`,
+      ],
+      branch: input.branch,
+    });
+
+    const replayed = await apiClient.replayRun(input.runId, {
+      payload: input.payload,
+      metadata: input.metadata,
+      tags: input.tags,
+      queue: input.queue,
+      concurrencyKey: input.concurrencyKey,
+      machine: input.machine,
+      version: input.version,
+      region: input.region,
+      delay: input.delay,
+      ttl: input.ttl,
+      idempotencyKey: input.idempotencyKey,
+      maxAttempts: input.maxAttempts,
+      maxDuration: input.maxDuration,
+      priority: input.priority,
+    });
+
+    const runUrl = await ctx.getDashboardUrl(`/projects/v3/${projectRef}/runs/${replayed.id}`);
+
+    const content = [
+      `Run ${input.runId} replayed as ${replayed.id}.`,
       `[View in dashboard](${runUrl})`,
     ];
 
@@ -356,6 +460,10 @@ export const listRunsTool = {
       );
     }
 
+    if (input.cursor !== undefined && input.before !== undefined) {
+      return respondWithError("Invalid arguments: pass cursor or before, not both");
+    }
+
     const projectRef = await ctx.getProjectRef({
       projectRef: input.projectRef,
       cwd: input.configPath,
@@ -373,6 +481,7 @@ export const listRunsTool = {
 
     const result = await apiClient.listRuns({
       after: input.cursor,
+      before: input.before,
       limit: input.limit,
       status: input.status,
       taskIdentifier: input.taskIdentifier,
@@ -383,9 +492,16 @@ export const listRunsTool = {
       period: input.period,
       machine: input.machine,
       region: input.region,
+      queue: input.queue ? { type: "custom", name: input.queue } : undefined,
+      batch: input.batch,
+      schedule: input.schedule,
+      bulkAction: input.bulkAction,
     });
 
-    const formattedRuns = formatRunList(result);
+    // A previous page comes back oldest first; show it newest first like every other page.
+    const formattedRuns = formatRunList(
+      input.before ? { ...result, data: [...result.data].reverse() } : result
+    );
 
     return {
       content: [{ type: "text", text: formattedRuns }],
