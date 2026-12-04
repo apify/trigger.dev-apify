@@ -31,7 +31,7 @@ const Env = z.object({
   // case we fall back to TRIGGER_DEPLOYMENT_ID.
   TRIGGER_DEPLOYMENT_FRIENDLY_ID: z.string().optional(),
   TRIGGER_DEPLOYMENT_VERSION: z.string(),
-  TRIGGER_WORKLOAD_CONTROLLER_ID: z.string().default(`controller_${randomUUID()}`),
+  TRIGGER_WORKLOAD_CONTROLLER_ID: z.string().default(() => `controller_${randomUUID()}`),
   TRIGGER_ENV_ID: z.string(),
   OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url(),
   TRIGGER_WARM_START_URL: z.string().optional(),
@@ -39,12 +39,17 @@ const Env = z.object({
   TRIGGER_WARM_START_KEEPALIVE_MS: z.coerce.number().default(300_000),
   TRIGGER_MACHINE_CPU: z.string().default("0"),
   TRIGGER_MACHINE_MEMORY: z.string().default("0"),
+  // Set in a named machine's image
+  TRIGGER_NAMED_MACHINE: z.string().optional(),
   TRIGGER_RUNNER_ID: z.string(),
   TRIGGER_METADATA_URL: z.string().optional(),
 
   // Timeline metrics
   TRIGGER_POD_SCHEDULED_AT_MS: DateEnv,
   TRIGGER_DEQUEUED_AT_MS: DateEnv,
+  // Set when the runner was held until its supervisor was reachable
+  TRIGGER_SUPERVISOR_WAIT_STARTED_AT_MS: DateEnv.optional(),
+  TRIGGER_SUPERVISOR_WAIT_MS: z.coerce.number().optional(),
 
   // May be overridden
   TRIGGER_RUN_ID: z.string().optional(), // This is set for cold starts and restores
@@ -85,9 +90,6 @@ export class RunnerEnv {
   // Base environment variables
   get NODE_ENV() {
     return this.env.NODE_ENV;
-  }
-  get NODE_EXTRA_CA_CERTS() {
-    return this.env.NODE_EXTRA_CA_CERTS;
   }
   get UV_USE_IO_URING() {
     return this.env.UV_USE_IO_URING;
@@ -134,6 +136,9 @@ export class RunnerEnv {
   get TRIGGER_MACHINE_MEMORY() {
     return this.env.TRIGGER_MACHINE_MEMORY;
   }
+  get TRIGGER_NAMED_MACHINE() {
+    return this.env.TRIGGER_NAMED_MACHINE;
+  }
   get TRIGGER_METADATA_URL() {
     return this.env.TRIGGER_METADATA_URL;
   }
@@ -142,6 +147,12 @@ export class RunnerEnv {
   }
   get TRIGGER_DEQUEUED_AT_MS() {
     return this.env.TRIGGER_DEQUEUED_AT_MS;
+  }
+  get TRIGGER_SUPERVISOR_WAIT_STARTED_AT_MS() {
+    return this.env.TRIGGER_SUPERVISOR_WAIT_STARTED_AT_MS;
+  }
+  get TRIGGER_SUPERVISOR_WAIT_MS() {
+    return this.env.TRIGGER_SUPERVISOR_WAIT_MS;
   }
 
   // Overridable values
@@ -243,7 +254,6 @@ export class RunnerEnv {
   gatherProcessEnv(): Record<string, string> {
     const $env = {
       NODE_ENV: this.NODE_ENV,
-      NODE_EXTRA_CA_CERTS: this.NODE_EXTRA_CA_CERTS,
       OTEL_EXPORTER_OTLP_ENDPOINT: this.OTEL_EXPORTER_OTLP_ENDPOINT,
       TRIGGER_OTEL_EXPORTER_OTLP_ENDPOINT: this.OTEL_EXPORTER_OTLP_ENDPOINT,
       UV_USE_IO_URING: this.UV_USE_IO_URING,

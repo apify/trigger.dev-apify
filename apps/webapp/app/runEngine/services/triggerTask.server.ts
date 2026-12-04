@@ -6,6 +6,7 @@ import {
 import type { Tracer } from "@opentelemetry/api";
 import { tryCatch } from "@trigger.dev/core/utils";
 import {
+  type RunExecutionPolicy,
   type TriggerTaskRequestBody,
   formatDurationMilliseconds,
   RunAnnotations,
@@ -17,6 +18,7 @@ import {
 import {
   parseNaturalLanguageDurationInMs,
   parseTraceparent,
+  resolveShard,
   RunId,
   serializeTraceparent,
   stringifyDuration,
@@ -30,6 +32,9 @@ import { handleMetadataPacket } from "~/utils/packets";
 import { startSpan } from "~/v3/tracing.server";
 import { mintFriendlyIdForKind } from "~/v3/runOpsMigration/mintAnchoredRunFriendlyId.server";
 import { resolveRunMintTarget } from "~/v3/runOpsMigration/resolveRunMintTarget.server";
+import { refuseMemoryDbParentNotFound } from "~/v3/runOpsMigration/memoryDbParent.server";
+import { rootResidency } from "~/v3/runOpsMigration/resolveRootResidency.server";
+import { MEMORYDB_SHARD_KEY, organizationContext } from "@internal/run-store";
 import type {
   TriggerTaskServiceOptions,
   TriggerTaskServiceResult,
@@ -40,11 +45,20 @@ import {
   type IdempotencyKeyConcern,
   type ClaimedIdempotency,
 } from "../concerns/idempotencyKeys.server";
-import { resolveScheduledQueueSplitEnabled } from "../concerns/workerQueueSplit.server";
-import { workerQueueForBirth } from "../concerns/workerQueueAssignment.server";
-import { resolveComputeMigration } from "../concerns/computeMigration.server";
-import { workerRegionRegistry, backingForQueue, regionForQueue } from "~/v3/workerRegions.server";
+import {
+  environmentWorkerQueueOverride,
+  workerQueueForBirth,
+} from "../concerns/workerQueueAssignment.server";
+import { allowsAnyCompat, resolveComputeMigration } from "../concerns/computeMigration.server";
+import {
+  workerRegionRegistry,
+  backingForQueue,
+  regionForQueue,
+  selfBackingWorkerGroups,
+} from "~/v3/workerRegions.server";
 import { globalFlagsRegistry } from "~/v3/globalFlagsRegistry.server";
+import { sandboxTasksEnabled } from "~/v3/sandboxTasksFlag.server";
+import { computeOnlyEnabled } from "~/v3/computeOnlyFlag.server";
 import {
   publishClaim as publishMollifierClaim,
   releaseClaim as releaseMollifierClaim,
@@ -212,9 +226,16 @@ export class RunEngineTriggerTaskService {
   // region — or the default char when the run targets the default region.
   private async mintRunFriendlyId(
     environment: AuthenticatedEnvironment,
-    parentRunFriendlyId?: string,
-    region?: string
+    parentRunFriendlyId: string | undefined,
+    region: string | undefined,
+    kind: { keyed: boolean; token: boolean; delayed: boolean; debounced: boolean }
   ): Promise<string> {
+    if (
+      !parentRunFriendlyId &&
+      (await rootResidency.allowsRootRun(environment.organization.featureFlags, kind))
+    ) {
+      return mintFriendlyIdForKind({ kind: "runOpsId", shardChar: MEMORYDB_SHARD_KEY });
+    }
     return mintFriendlyIdForKind(
       await resolveRunMintTarget({
         environment: {
@@ -261,8 +282,17 @@ export class RunEngineTriggerTaskService {
             (await this.mintRunFriendlyId(
               environment,
               body.options?.parentRunId,
-              body.options?.region
+              body.options?.region,
+              {
+                keyed: Boolean(options.idempotencyKey ?? body.options?.idempotencyKey),
+                token: Boolean(options.oneTimeUseToken),
+                delayed: Boolean(body.options?.delay),
+                debounced: Boolean(body.options?.debounce),
+              }
             ));
+          if (resolveShard(runFriendlyId) === MEMORYDB_SHARD_KEY) {
+            organizationContext.markBornHere();
+          }
           const triggerRequest = {
             taskId,
             friendlyId: runFriendlyId,
@@ -360,6 +390,10 @@ export class RunEngineTriggerTaskService {
               )
             : undefined;
 
+          if (body.options?.parentRunId && !parentRun) {
+            refuseMemoryDbParentNotFound(body.options.parentRunId);
+          }
+
           const parentRunValidation = this.validator.validateParentRun({
             taskId,
             parentRun: parentRun ?? undefined,
@@ -443,11 +477,18 @@ export class RunEngineTriggerTaskService {
           const parkedOnExternalDeploymentId =
             externalDeploymentResolution?.outcome === "park" ? externalDeploymentId : undefined;
 
-          const { queueName, lockedQueueId, taskTtl, taskKind, gates } =
-            await this.queueConcern.resolveQueueProperties(
-              triggerRequest,
-              lockedToBackgroundWorker ?? undefined
-            );
+          const {
+            queueName,
+            lockedQueueId,
+            taskTtl,
+            taskKind,
+            gates,
+            templateKey,
+            executionPolicy,
+          } = await this.queueConcern.resolveQueueProperties(
+            triggerRequest,
+            lockedToBackgroundWorker ?? undefined
+          );
 
           // Resolve TTL with precedence: per-trigger > task-level > dev default
           let ttl: string | undefined;
@@ -510,8 +551,32 @@ export class RunEngineTriggerTaskService {
             ? regionForQueue(baseWorkerQueue, workerGroups)
             : undefined;
           const backing = baseWorkerQueue
-            ? backingForQueue(baseWorkerQueue, workerGroups)
+            ? backingForQueue(
+                baseWorkerQueue,
+                workerGroups,
+                selfBackingWorkerGroups(
+                  env.RUN_ENGINE_MIXED_RUNTIME_WORKER_GROUPS,
+                  env.TRIGGER_WORKER_QUEUE_V2_ENABLED === "1"
+                )
+              )
             : undefined;
+          const orgFeatureFlags = environment.organization.featureFlags as Record<
+            string,
+            unknown
+          > | null;
+          const environmentOverride = environmentWorkerQueueOverride({
+            orgFeatureFlags,
+            environmentId: environment.id,
+            environmentType: environment.type,
+          });
+          // Deployed runs of a compute-only org or a secret proxy project run only on microVMs, like
+          // sandboxes, whatever the env or org worker queue overrides say. Only microVM cells
+          // provide the secret proxy.
+          const computeOnly =
+            environment.type !== "DEVELOPMENT" && computeOnlyEnabled(orgFeatureFlags);
+          const secretProxyRequired =
+            environment.type !== "DEVELOPMENT" && environment.project.secretProxyEnabled;
+          const pinnedToCompute = !!executionPolicy || computeOnly || secretProxyRequired;
           const migrated = resolveComputeMigration({
             baseWorkerQueue,
             baseEnableFastPath: enableFastPath,
@@ -519,13 +584,48 @@ export class RunEngineTriggerTaskService {
             backing,
             planType,
             orgId: environment.organization.id,
-            orgFeatureFlags: environment.organization.featureFlags as Record<
-              string,
-              unknown
-            > | null,
+            orgFeatureFlags,
             flags: globalFlagsRegistry.current(),
             envType: environment.type,
+            // Sandboxes only run on microVMs, whatever the org's migration state.
+            environmentCompat: pinnedToCompute ? "compute" : environmentOverride.compat,
+            templateKey,
           });
+
+          if (executionPolicy && !sandboxTasksEnabled(orgFeatureFlags)) {
+            throw new ServiceValidationError(
+              `Task "${taskId}" is a sandbox, but sandbox tasks are not enabled for this organization.`
+            );
+          }
+
+          const onMicrovmGroup =
+            baseWorkerQueue !== undefined &&
+            workerGroups.find((group) => group.masterQueue === baseWorkerQueue)?.workloadType ===
+              "MICROVM";
+          if (
+            pinnedToCompute &&
+            environment.type !== "DEVELOPMENT" &&
+            !migrated.compute &&
+            !(onMicrovmGroup && templateKey)
+          ) {
+            if (executionPolicy) {
+              throw new ServiceValidationError(
+                `Task "${taskId}" is a sandbox and needs microVM compute, which is not available ${
+                  templateKey ? "in this region" : "for this deployment (no compute template)"
+                }.`
+              );
+            }
+            // The reason stays in the log: the caller only learns what to do next.
+            logger.warn("Trigger refused: compute-only run has nowhere to start", {
+              organizationId: environment.organizationId,
+              environmentId: environment.id,
+              taskId,
+              reason: templateKey ? "no_compute_in_region" : "no_template",
+            });
+            throw new ServiceValidationError(
+              "This task can't run on its current version. Deploy again and trigger the new version, or contact support if it keeps failing."
+            );
+          }
 
           const triggerSource = options.triggerSource ?? "api";
           const triggerAction = options.triggerAction ?? "trigger";
@@ -539,33 +639,41 @@ export class RunEngineTriggerTaskService {
             externalDeploymentId,
             webhookDeliveryId: options.webhookDeliveryId,
             webhookEndpointId: options.webhookEndpointId,
+            ...(options.sessionInSeq !== undefined ? { sessionInSeq: options.sessionInSeq } : {}),
+            ...(options.sessionInFirstSeq !== undefined
+              ? { sessionInFirstSeq: options.sessionInFirstSeq }
+              : {}),
+            ...(secretProxyRequired && { secretProxyRequired: true as const }),
+            ...(executionPolicy
+              ? { executionMode: "SANDBOX" as const, executionPolicy, sessionId: options.sessionId }
+              : {}),
+            ...(computeOnly && { computeOnly: true as const }),
+            ...(options.bufferAnnotation ? { buffer: options.bufferAnnotation } : {}),
           };
 
-          // Preserve scheduled lineage independently of the queue-name version.
-          // Rollout decisions use already-loaded org flags and registry data.
-          const scheduledQueueSplitEnabled =
-            environment.type !== "DEVELOPMENT" &&
-            resolveScheduledQueueSplitEnabled({
-              orgFeatureFlags: environment.organization.featureFlags as Record<
-                string,
-                unknown
-              > | null,
-              globalDefault: env.TRIGGER_WORKER_QUEUE_SCHEDULED_SPLIT_ENABLED === "1",
-            });
           const workerQueue =
             migrated.workerQueue !== undefined
               ? workerQueueForBirth({
                   workerQueue: migrated.workerQueue,
                   region: migrated.region,
                   envType: environment.type,
-                  orgFeatureFlags: environment.organization.featureFlags as Record<
-                    string,
-                    unknown
-                  > | null,
-                  globalDefault: env.TRIGGER_WORKER_QUEUE_V2_ENABLED === "1",
+                  orgFeatureFlags,
+                  v2Enabled: env.TRIGGER_WORKER_QUEUE_V2_ENABLED === "1",
+                  splitEnabled: env.TRIGGER_WORKER_QUEUE_SCHEDULED_SPLIT_ENABLED === "1",
+                  environmentOverride: pinnedToCompute
+                    ? { ...environmentOverride, compat: "compute" }
+                    : environmentOverride,
                   workerGroups,
                   rootTriggerSource: annotations.rootTriggerSource,
-                  splitEnabled: scheduledQueueSplitEnabled,
+                  templateFallback: migrated.templateFallback,
+                  compute: migrated.compute,
+                  anyCompatAllowed: allowsAnyCompat({
+                    planType,
+                    orgId: environment.organization.id,
+                    orgFeatureFlags,
+                    flags: globalFlagsRegistry.current(),
+                    templateKey,
+                  }),
                 })
               : migrated.workerQueue;
 
@@ -786,7 +894,7 @@ export class RunEngineTriggerTaskService {
                     // bypasses ensure neither reaches the mollify branch.
                     onDebounced:
                       body.options?.debounce && body.options?.resumeParentOnCompletion
-                        ? async ({ existingRun, waitpoint, debounceKey }) => {
+                        ? async ({ existingRun, waitpoint, debounceKey, blockRun }) => {
                             return await this.traceEventConcern.traceDebouncedRun(
                               triggerRequest,
                               parentRun?.taskEventStore,
@@ -803,6 +911,7 @@ export class RunEngineTriggerTaskService {
                                     : spanEvent.traceparent?.spanId
                                       ? `${spanEvent.traceparent.spanId}:${spanEvent.spanId}`
                                       : spanEvent.spanId;
+                                if (blockRun) await blockRun(spanId);
                                 return spanId;
                               }
                             );
@@ -938,6 +1047,13 @@ export class RunEngineTriggerTaskService {
       rootTriggerSource: string;
       rootScheduleId?: string | undefined;
       externalDeploymentId?: string | undefined;
+      executionMode?: "SANDBOX";
+      computeOnly?: true;
+      secretProxyRequired?: true;
+      executionPolicy?: RunExecutionPolicy;
+      sessionId?: string;
+      sessionInSeq?: number;
+      sessionInFirstSeq?: number;
     };
     parkedOnExternalDeploymentId?: string;
     planType?: string;
@@ -972,10 +1088,7 @@ export class RunEngineTriggerTaskService {
       // `string` on the API path, but the BatchQueue worker rebuilds
       // body.options from Redis-stored items (Record<string, unknown>),
       // which can still carry the pre-fix shape from in-flight batches.
-      concurrencyKey:
-        typeof args.body.options?.concurrencyKey === "number"
-          ? String(args.body.options.concurrencyKey)
-          : args.body.options?.concurrencyKey,
+      concurrencyKey: runConcurrencyKey(args.body.options?.concurrencyKey),
       queue: args.queueName,
       lockedQueueId: args.lockedQueueId,
       gates: args.gates,
@@ -1071,4 +1184,17 @@ export class RunEngineTriggerTaskService {
       },
     };
   }
+}
+
+/**
+ * The run's own key: the `default` of an object concurrencyKey, else the value as a
+ * string (batch items rebuilt from stored options can still carry a number).
+ */
+function runConcurrencyKey(
+  concurrencyKey: string | number | Record<string, string> | undefined
+): string | undefined {
+  if (typeof concurrencyKey === "object" && concurrencyKey !== null) {
+    return concurrencyKey.default;
+  }
+  return typeof concurrencyKey === "number" ? String(concurrencyKey) : concurrencyKey;
 }

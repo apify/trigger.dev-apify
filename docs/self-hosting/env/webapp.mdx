@@ -11,7 +11,11 @@ mode: "wide"
 | `SESSION_SECRET`                                 | Yes      | —                     | Session encryption secret. Run: `openssl rand -hex 16`                                                             |
 | `MAGIC_LINK_SECRET`                              | Yes      | —                     | Magic link encryption secret. Run: `openssl rand -hex 16`                                                          |
 | `ENCRYPTION_KEY`                                 | Yes      | —                     | Secret store encryption key. Run: `openssl rand -hex 16`                                                           |
+| `ENVIRONMENT_ENCRYPTION_ENABLED` | No | false | Master gate for automatic per-environment encryption enrollment. Also requires `environmentEncryptionEnabled` in organization feature flags or the global feature flag (organization overrides global; unset is false). Enable only after all instances have been upgraded. Existing encrypted environments continue using their keys if any rollout gate is later disabled. |
+| `ENVIRONMENT_ENCRYPTION_KMS_KEY_ARN` | No | unset | Resolved symmetric AWS KMS key ARN for wrapping new environments' keys. Unset uses `ENCRYPTION_KEYRING` (or the legacy `ENCRYPTION_KEY`) locally, without AWS access. Changing this does not alter existing environment-key versions. |
 | `MANAGED_WORKER_SECRET`                          | Yes      | —                     | Managed worker secret. Must be set and match supervisor. Run: `openssl rand -hex 32`                               |
+| `PUBLIC_TOKEN_SUBJECT_SECRET`                    | No       | `ENCRYPTION_KEY`      | Key that encrypts the environment id inside public access tokens. Set it to keep this separate from the secret store key. Run: `openssl rand -hex 32` |
+| `PUBLIC_TOKEN_SEALED_SUBJECT_ENABLED`            | No       | false                 | Encrypt the environment id inside newly minted public access tokens. Turn on only once every webapp instance runs a version that can read them. |
 | `ALLOW_INSECURE_DEFAULT_SECRETS`                 | No       | false                 | Boot even if a secret is still a known-insecure published default. Temporary escape hatch for values you can't safely rotate yet (see [Secrets](/self-hosting/kubernetes#secrets)). |
 | **Domains & ports**                              |          |                       |                                                                                                                    |
 | `REMIX_APP_PORT`                                 | No       | 3030                  | Remix app port.                                                                                                    |
@@ -20,6 +24,7 @@ mode: "wide"
 | `API_ORIGIN`                                     | No       | `APP_ORIGIN`          | API origin URL.                                                                                                    |
 | `STREAM_ORIGIN`                                  | No       | `APP_ORIGIN`          | Realtime stream origin URL.                                                                                        |
 | `ELECTRIC_ORIGIN`                                | No       | http://localhost:3060 | Electric origin URL.                                                                                               |
+| `DOCS_ORIGINS` | No | https://trigger.dev | Comma-separated docs site origins that may read the signed-in user with credentials, for personalized docs. Set it empty to allow none. |
 | **Postgres**                                     |          |                       |                                                                                                                    |
 | `DATABASE_URL`                                   | Yes      | —                     | PostgreSQL connection string.                                                                                      |
 | `DIRECT_URL`                                     | Yes      | —                     | Direct DB connection string used for migrations etc.                                                               |
@@ -44,6 +49,13 @@ mode: "wide"
 | `WHITELISTED_EMAILS`                             | No       | —                     | Whitelisted emails regex.                                                                                          |
 | `BLOCKED_EMAIL_DOMAINS`                          | No       | —                     | Comma-separated email domains that can't sign in or sign up, including their subdomains.                           |
 | `LOGIN_RATE_LIMITS_ENABLED`                      | No       | true                  | Enable rate limiting on magic-link login.                                                                          |
+| `MAGIC_LINK_SAME_BROWSER_REQUIRED`               | No       | true                  | Only accept a magic link opened in the browser that requested it. Set to false to allow opening it on another device.|
+| `PERSONAL_ACCESS_TOKEN_EXPIRY_DAYS`              | No       | 30,90,365             | Lifetimes, in days (1 to 3650), offered when creating a personal access token on the dashboard. Comma-separated. The longest is also the furthest a custom expiry date can be. |
+| `PERSONAL_ACCESS_TOKEN_DEFAULT_EXPIRY_DAYS`      | No       | 90                    | The lifetime preselected when creating a personal access token. If it isn't one of the offered lifetimes, the shortest is preselected. |
+| `CLI_LOGIN_IDLE_TIMEOUT_DAYS`                    | No       | 7                     | A token minted by a CLI or MCP login stops working after this many days without use. Set to 0 to turn this off. Each token keeps the value it was minted with. |
+| `PERSONAL_ACCESS_TOKEN_EXPIRY_EMAILS_ENABLED`    | No       | true                  | Email the owner 7 days before a dashboard-created personal access token expires, and again when it has. Only runs when `EMAIL_TRANSPORT` is set. |
+| `TURNSTILE_SITE_KEY`                             | No       | —                     | Cloudflare Turnstile site key. With `TURNSTILE_SECRET_KEY`, adds a bot check to the magic-link sign-in form.       |
+| `TURNSTILE_SECRET_KEY`                           | No       | —                     | Cloudflare Turnstile secret key, used to verify the check on the server. Turnstile is off unless both keys are set.|
 | `AUTH_GITHUB_CLIENT_ID`                          | No       | —                     | GitHub client ID.                                                                                                  |
 | `AUTH_GITHUB_CLIENT_SECRET`                      | No       | —                     | GitHub client secret.                                                                                              |
 | `CSP_IMG_SRC_ALLOWLIST`                          | No       | —                     | Extra hosts the dashboard may load images from, e.g. an SSO or avatar host serving profile images. A comma-separated list of exact origins (`https://sso.example.com`); a wildcard host such as `https://*.example.com` is refused. |
@@ -85,6 +97,12 @@ mode: "wide"
 | `API_RATE_LIMIT_METRICS_MAX_ENTRIES`             | No       | 10000                 | Cap on distinct (environment, bucket) entries held between flushes.                                                |
 | `API_RATE_LIMIT_METRICS_WAIT_FOR_ASYNC_INSERT`   | No       | 0                     | Wait for ClickHouse to write each async insert of API rate limit metrics, surfacing write failures.                |
 | `API_RATE_LIMIT_METRICS_INSERT_BUSY_TIMEOUT_MS`  | No       | 10000                 | How long ClickHouse buffers API rate limit metric inserts before writing a part.                                   |
+| `API_KEY_ALLOW_PRIVATE_IP_RANGES`                | No       | 0                     | Allow private and reserved ranges in API key IP allowlists.                                                        |
+| `WEBHOOK_METRICS_FLUSH_INTERVAL_MS`              | No       | 10000                 | How often aggregated webhook limit metrics are flushed to ClickHouse.                                              |
+| `WEBHOOK_METRICS_MAX_ENTRIES`                    | No       | 10000                 | Cap on distinct (environment, bucket) entries held between flushes.                                                |
+| `WEBHOOK_METRICS_MAX_ENDPOINTS`                  | No       | 500                   | Cap on endpoints with their own webhook metric rows per environment and bucket; environment totals still count all. |
+| `QUEUE_SIZE_METRICS_INTERVAL_SEC`                | No       | 30                    | Queue size sampling interval in seconds; must divide 60.                                                           |
+| `QUEUE_SIZE_METRICS_MAX_ENVS`                    | No       | 2000                  | Most environments sampled per interval.                                                                            |
 | `DEPLOYMENT_RATE_LIMIT_REFILL_INTERVAL`          | No       | 10s                   | Deployment endpoints rate limit refill interval.                                                                   |
 | `DEPLOYMENT_RATE_LIMIT_MAX`                      | No       | 1500                  | Deployment endpoints rate limit max.                                                                               |
 | `DEPLOYMENT_RATE_LIMIT_REFILL_RATE`              | No       | 500                   | Deployment endpoints rate limit refill rate.                                                                       |
@@ -98,6 +116,8 @@ mode: "wide"
 | `DEPLOY_REGISTRY_NAMESPACE`                      | No       | trigger               | Deploy registry namespace.                                                                                         |
 | `DEPLOY_REGISTRY_ECR_DEFAULT_REPOSITORY_POLICY`  | No       | —                     | Raw IAM policy JSON applied via SetRepositoryPolicy to every ECR repo created by the webapp. Use to grant cross-account pull access to EKS workers when the ECR account is separate from the cluster account. |
 | `DEPLOY_IMAGE_PLATFORM`                          | No       | linux/amd64           | Deploy image platform, same values as docker `--platform` flag.                                                    |
+| `DEPLOY_BASE_IMAGES`                             | No       | —                     | Base images every deploy must build on, as comma-separated `runtime=image@sha256:<digest>`. See [custom base images](/self-hosting/overview#custom-base-images). |
+| `DEPLOY_BUILD_BASE_IMAGES`                       | No       | —                     | Build-stage images, in the same format as `DEPLOY_BASE_IMAGES`. See [custom base images](/self-hosting/overview#custom-base-images). |
 | `DEPLOY_TIMEOUT_MS`                              | No       | 480000 (8m)           | Deploy timeout (ms).                                                                                               |
 | `DEPLOY_QUEUE_TIMEOUT_MS`                        | No       | 900000 (15m)          | Deploy queue timeout (ms).                                                                                         |
 | **Object store (S3)**                            |          |                       |                                                                                                                    |
@@ -118,6 +138,14 @@ mode: "wide"
 | `ARTIFACTS_OBJECT_STORE_ACCESS_KEY_ID`           | No       | —                     | Optional artifacts store access key.                                                                               |
 | `ARTIFACTS_OBJECT_STORE_SECRET_ACCESS_KEY`       | No       | —                     | Optional artifacts store secret key.                                                                               |
 | `ARTIFACTS_OBJECT_STORE_REGION`                  | No       | —                     | Optional artifacts store region.                                                                                   |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_BASE_URL`         | No       | —                     | Optional separate store for deployment index snapshots. If not set, uses main object store.                        |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_BUCKET`           | No       | —                     | Deployment index store bucket. Required together with the base URL.                                                |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_ACCESS_KEY_ID`    | No       | —                     | Deployment index store access key.                                                                                 |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_SECRET_ACCESS_KEY` | No       | —                     | Deployment index store secret key.                                                                                 |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_REGION`           | No       | —                     | Deployment index store region.                                                                                     |
+| `DEPLOYMENT_INDEX_OBJECT_STORE_SERVICE`          | No       | s3                    | Deployment index store service.                                                                                    |
+| `DEPLOYMENT_INDEX_UPLOAD_MAX_ATTEMPTS`           | No       | 4                     | Attempts to store a deployment's index before the deploy fails.                                                    |
+| `DEPLOYMENT_INDEX_CAPTURE_ENABLED`               | No       | false                 | Set to true to store each deployment's full index in object storage when it deploys. |
 | **Alerts**                                       |          |                       |                                                                                                                    |
 | `ORG_SLACK_INTEGRATION_CLIENT_ID`                | No       | —                     | Slack client ID. Required for Slack alerts.                                                                        |
 | `ORG_SLACK_INTEGRATION_CLIENT_SECRET`            | No       | —                     | Slack client secret. Required for Slack alerts.                                                                    |
@@ -143,6 +171,7 @@ mode: "wide"
 | `STREAMING_BATCH_MAX_ITEMS`                      | No       | 1000                  | Max items in streaming batch (v3 API, requires SDK 4.3.1+).                                                        |
 | `STREAMING_BATCH_ITEM_MAXIMUM_SIZE`              | No       | 3145728 (3MB)         | Max size per item in streaming batch.                                                                              |
 | `STREAMING_BATCH_INGEST_CONCURRENCY`             | No       | 10                    | Items ingested concurrently per streaming batch request. Peak memory ≈ this × item size. Set to 1 for sequential. |
+| `ENVIRONMENT_VARIABLES_COMPARE_MAX_KEYS`         | No       | 1000                  | Most keys one environment variables comparison compares, and most values the Needs attention page checks for empty ones. Above it the dashboard asks to search or pick fewer keys. |
 | **OTel limits**                                  |          |                       |                                                                                                                    |
 | `TRIGGER_OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`        | No       | 1024                  | OTel span attribute count limit.                                                                                   |
 | `TRIGGER_OTEL_LOG_ATTRIBUTE_COUNT_LIMIT`         | No       | 1024                  | OTel log attribute count limit.                                                                                    |
@@ -155,7 +184,9 @@ mode: "wide"
 | `SERVER_OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`  | No       | 8192                  | OTel span attribute value length limit.                                                                            |
 | **Task events**                                  |          |                       |                                                                                                                    |
 | `EVENT_REPOSITORY_DEFAULT_STORE`                 | No       | postgres              | Where to store task events. Set to `clickhouse_v2` to store in ClickHouse (recommended for production).            |
+| `EVENT_REPOSITORY_V1_REROUTE_ENABLED`            | No       | 1                     | Routes the retired `clickhouse` store to `clickhouse_v2`, for new events and for reads. Set `EVENT_REPOSITORY_DEFAULT_STORE=clickhouse_v2` and [copy older events](/self-hosting/docker#move-from-the-legacy-clickhouse-store) to keep them. `0` keeps the legacy store temporarily and will be removed. |
 | `EVENT_REPOSITORY_POSTGRES_WRITES_DISABLED`      | No       | 0                     | Skip all PostgreSQL task-event writes (set to `1`). Only enable when `EVENT_REPOSITORY_DEFAULT_STORE` is `clickhouse_v2`, otherwise task events are lost. |
+| `EVENTS_CLICKHOUSE_RETENTION_DAYS`               | No       | 30                    | Days to keep task events stored in ClickHouse (`clickhouse_v2`). The table deletes them 7 days after that. Only applies to events written after a change: existing events keep the expiry they were stored with. Set `365` to keep the previous one-year retention. With Docker set it in `.env`, with the Helm chart through `webapp.extraEnvVars`.|
 | **Realtime**                                     |          |                       |                                                                                                                    |
 | `REALTIME_BACKEND_NATIVE_ENABLED`                | No       | 0                     | Set to `1` to enable native realtime run subscriptions and change notifications. When `0`, subscriptions use Electric. The Helm chart sets this to `1`. |
 | `REALTIME_BACKEND_DEFAULT`                       | No       | electric              | Backend for run subscriptions when native realtime is enabled and no `realtimeBackend` feature-flag override is set. One of `electric`, `native`, `shadow`. The Helm chart sets this to `native`. Separate from realtime stream version settings. |
@@ -167,6 +198,13 @@ mode: "wide"
 | `REALTIME_STREAMS_S2_ENDPOINT`                    | No       | —                     | Custom S2 API endpoint, including the `/v1` suffix (e.g. `http://s2/v1` for the bundled s2-lite). Omit to use hosted S2 at s2.dev. |
 | `REALTIME_STREAMS_S2_SKIP_ACCESS_TOKENS`         | No       | false                 | Skip minting per-stream access tokens. Set to `true` for s2-lite, which needs no authentication.                    |
 | `REALTIME_STREAMS_S2_ACCESS_TOKEN`               | No       | —                     | S2 access token. Required for hosted S2 unless `REALTIME_STREAMS_S2_SKIP_ACCESS_TOKENS` is `true`.                  |
+| **Deployment build logs (remote builds)**        |          |                       |                                                                                                                    |
+| `S2_ENABLED`                                     | No       | 0                     | Set to `1` to store the logs of builds that run on a remote build server in S2. Requires `S2_ACCESS_TOKEN` and `S2_DEPLOYMENT_LOGS_BASIN_NAME`. A self-hosted deploy builds in the CLI, which prints the build output in your terminal, so there is no server-side build log and the deployment page has no Build logs tab. You don't need these variables to self-host. |
+| `S2_ACCESS_TOKEN`                                | No       | —                     | S2 access token used to write build logs. Any non-empty value works with s2-lite.                                   |
+| `S2_DEPLOYMENT_LOGS_BASIN_NAME`                  | No       | —                     | S2 basin that holds deployment build logs.                                                                         |
+| `S2_DEPLOYMENT_LOGS_ENDPOINT`                    | No       | —                     | Custom S2 API endpoint for build logs, including the `/v1` suffix (e.g. `http://s2/v1` for the bundled s2-lite). Omit to use hosted S2 at s2.dev. The dashboard reads build logs from a custom endpoint. The CLI can't follow them from one, so `deploy` points to the dashboard for the logs. |
+| `S2_DEPLOYMENT_LOGS_PUBLIC_ENDPOINT`             | No       | —                     | The S2 endpoint browsers read build logs from, when it differs from `S2_DEPLOYMENT_LOGS_ENDPOINT` (e.g. the public URL of your s2-lite). |
+| `S2_DEPLOYMENT_LOGS_SKIP_ACCESS_TOKENS`          | No       | 0                     | Set to `1` for s2-lite, which has no access tokens: build logs are read without a scoped token, and the CLI doesn't follow them. Anyone who can reach the endpoint can read every project's build logs, so use it only for local development or a single-tenant install. |
 | **Bootstrap**                                    |          |                       |                                                                                                                    |
 | `TRIGGER_BOOTSTRAP_ENABLED`                      | No       | 0                     | Trigger bootstrap enabled.                                                                                         |
 | `TRIGGER_BOOTSTRAP_WORKER_GROUP_NAME`            | No       | —                     | Trigger bootstrap worker group name.                                                                               |
@@ -187,6 +225,18 @@ mode: "wide"
 | `RUN_ENGINE_DEFAULT_MAX_TTL`                     | No       | —                     | Maximum TTL for all runs (e.g. "14d"). Runs without a TTL use this as default; runs with a larger TTL are clamped. |
 | `MAXIMUM_DEV_QUEUE_SIZE`                         | No       | —                     | Maximum queued runs per queue in development environments.                                                         |
 | `MAXIMUM_DEPLOYED_QUEUE_SIZE`                    | No       | —                     | Maximum queued runs per queue in deployed (staging/prod) environments.                                             |
+| **Webhooks**                                     |          |                       |                                                                                                                    |
+| `WEBHOOK_ENABLED`                                | No       | 0                     | Set to `1` to run hosted webhooks: ingest, delivery and waiters. See [Webhooks](#webhooks). |
+| `WEBHOOK_REDIS_HOST`                             | No       | localhost             | A node of the Redis cluster webhooks use for their queue and waiters. It must run in cluster mode. |
+| `WEBHOOK_REDIS_PORT`                             | No       | 6379                  | Port of that node. |
+| `WEBHOOK_REDIS_USERNAME`                         | No       | —                     | Webhooks Redis username. |
+| `WEBHOOK_REDIS_PASSWORD`                         | No       | —                     | Webhooks Redis password. |
+| `WEBHOOK_REDIS_TLS_DISABLED`                     | No       | `REDIS_TLS_DISABLED`  | Set to `true` to connect to the webhooks Redis without TLS. |
+| `WEBHOOK_INGRESS_ORIGIN`                         | No       | `API_ORIGIN`          | Public origin of the webhook URLs, for when you serve them from their own host. |
+| `WEBHOOK_INGRESS_BODY_SIZE_LIMIT_MB`             | No       | 1                     | Largest webhook request body accepted, in MB. |
+| `WEBHOOK_DATABASE_URL`                           | No       | `DATABASE_URL`        | A separate PostgreSQL database for webhook endpoints and deliveries. |
+| `WEBHOOK_DELIVERY_RETENTION_DAYS`                | No       | 30                    | How many days of deliveries the dashboard and API show. It doesn't delete anything: deliveries are kept for `WEBHOOK_DELIVERY_STORAGE_DAYS`, or longer when this is higher. |
+| `WEBHOOK_DELIVERY_STORAGE_DAYS`                  | No       | 30                    | How long deliveries are stored before they're deleted. Must be one of `3`, `7`, `30`, `90`, `180` or `365`; any other value stops the webapp from starting. |
 | **Misc**                                         |          |                       |                                                                                                                    |
 | `TRIGGER_TELEMETRY_DISABLED`                     | No       | —                     | Disable telemetry.                                                                                                 |
 | `NODE_MAX_OLD_SPACE_SIZE`                        | No       | 8192                  | Maximum memory allocation for Node.js heap in MiB (e.g. "4096" for 4GB).                                           |
@@ -196,6 +246,56 @@ mode: "wide"
 | `ADMIN_EMAILS`                                   | No       | —                     | Regex of user emails to automatically promote to admin on signup. Does not apply to existing users.                |
 | `ADMIN_DASHBOARD_ENABLED`                        | No       | 1                     | Set to anything other than `1` or `true` to disable the admin dashboard and user impersonation on this instance.   |
 | `EVENT_LOOP_MONITOR_ENABLED`                     | No       | 1                     | Node.js event loop lag monitor.                                                                                    |
+
+## Webhooks
+
+Hosted webhooks are off on a self-hosted instance until you turn them on:
+
+1. Run a Redis (or Valkey) cluster for webhooks and point `WEBHOOK_REDIS_HOST` and `WEBHOOK_REDIS_PORT` at one of its nodes. The webhook engine connects in cluster mode, so a standalone Redis won't work.
+2. Set `WEBHOOK_ENABLED=1` on the webapp.
+3. Give organizations access with the `hasWebhooksAccess` feature flag: turn it on for everyone on the admin dashboard's **Global Feature Flags** page, or for one organization from its feature flags on the **Organizations** page. An organization without it doesn't see Webhooks in the dashboard, and its deploys don't sync endpoints.
+
+Webhook URLs are served from `WEBHOOK_INGRESS_ORIGIN`, which defaults to `API_ORIGIN`, so providers need to reach that origin from the internet.
+
+The Docker Compose setup only passes the variables listed under the webapp service's `environment` in `hosting/docker/webapp/docker-compose.yml`, so add the webhook variables there. With the Helm chart, set them in `webapp.extraEnvVars`.
+
+## Logs page
+
+The dashboard [Logs page](/observability/logs) needs three things on a self-hosted instance:
+
+1. Store task events in ClickHouse: set `EVENT_REPOSITORY_DEFAULT_STORE=clickhouse_v2` (the default is `postgres`). See [Task events](/self-hosting/docker#task-events). The Logs page only searches events stored in ClickHouse. Switching the default doesn't move existing runs, and runs that already write to PostgreSQL keep writing there.
+2. Set `LOGS_SEARCH_DUAL_WRITE_ACTIVE=on` so new logs are also written to the table the Logs page searches. It's `off` by default, which leaves the page empty. It doesn't backfill: logs written before you turn it on aren't searchable. Setting it back to `off` stops new writes but keeps the rows already written. To turn it on for some organizations only, set it to `by-id` and list their IDs, comma-separated, in `LOGS_SEARCH_DUAL_WRITE_ORGANIZATION_IDS`.
+3. Give organizations access with the `hasLogsPageAccess` feature flag: turn it on for everyone on the admin dashboard's **Global Feature Flags** page, or for one organization from its feature flags on the **Organizations** page. Without it, only admins see **Logs** in the sidebar.
+
+The Logs page searches at most 30 days back, which isn't configurable. The search table keeps rows for 90 days.
+
+The Docker Compose setup only passes the variables listed under the webapp service's `environment` in `hosting/docker/webapp/docker-compose.yml`, so add `LOGS_SEARCH_DUAL_WRITE_ACTIVE` there, and `LOGS_SEARCH_DUAL_WRITE_ORGANIZATION_IDS` if you use `by-id` (`EVENT_REPOSITORY_DEFAULT_STORE` is already passed). With the Helm chart, set them in `webapp.extraEnvVars`.
+
+## Buffered tasks
+
+Buffered tasks work on a self-hosted instance with no extra services. One webapp process accepts items, stores them in your object store under the `buffer/` prefix, and turns closed windows into runs. [Self-hosting buffered tasks](/self-hosting/buffered-tasks) covers the object store check, bucket permissions, consumer processes, sizing and failure behavior.
+
+They need an object store that supports conditional writes (`If-None-Match: *`). The webapp checks at startup, and again every minute while the store refuses them. Without them, buffered triggers answer `501` and the webapp logs `Buffered tasks are disabled` with the reason; everything else works. The MinIO image in the Docker Compose setup supports them; MinIO releases from 2023 don't. When the store can't be reached at all, buffered triggers answer `503` and the check runs again after 10 seconds.
+
+Buffered tasks are on for every organization by default. Turn them off with `BUFFERED_TASKS_ENABLED=0`, or per organization with the `bufferedTasks` feature flag on the admin dashboard (an organization's own flag wins over the global one, which wins over the env var).
+
+| Name | Default | Description |
+| :--- | :------ | :---------- |
+| `BUFFERED_TASKS_ENABLED` | 1 | Whether organizations without their own `bufferedTasks` flag (and no global one) can buffer items. |
+| `BUFFERED_TASKS_OBJECT_STORE_PROTOCOL` | `OBJECT_STORE_DEFAULT_PROTOCOL` | The named object store provider to keep buffered items in (for example `s3`). Unset uses the default provider. |
+| `BUFFERED_TASKS_ROLE` | all | What this process does for buffered tasks. `all`: accept, store and run (one process does everything). `api`: accept items and forward them to the ingest service. `ingest`: only store items forwarded by `api` processes. `consumer`: only turn closed windows into runs. |
+| `BUFFERED_TASKS_INGEST_ORIGIN` | unset | Where `api` processes reach the ingest service, for example `http://buffer-ingest:3000`. Required with `BUFFERED_TASKS_ROLE=api`. |
+| `BUFFERED_TASKS_INGEST_SECRET` | unset | Shared secret between `api` and `ingest` processes. Required for both roles; the ingest endpoint answers `404` without it. Run: `openssl rand -hex 32` |
+| `BUFFERED_TASKS_SHARD_COUNT` | 1 with `all`, else 16 | How many shards windows are spread over (1 to 256). Each consumer process holds some of them. You can raise it later to a multiple of the current count (at most 4x per change, at least 10 minutes apart); it can't shrink. |
+| `BUFFERED_TASKS_INGEST_INTERVAL_MS` | 50 | How often the ingest process writes a batch of items to the object store. Each write is one request, so a longer interval costs less and adds latency to every buffered trigger. |
+| `BUFFERED_TASKS_INGEST_RATE_LIMIT_PER_SECOND` | 1000 | Buffered items per second per environment, separate from the API rate limit. The default for every organization; an organization's override in the back office replaces it. |
+| `BUFFERED_TASKS_INGEST_RATE_LIMIT_BURST` | 2000 | Burst size for the buffered item rate limit. The default for every organization. |
+| `BUFFERED_TASKS_MAX_HELD_WINDOWS_PER_ENV` | 100000 | Open windows an environment can have before new items get a `429`. |
+| `BUFFERED_TASKS_MAX_HELD_ITEMS_PER_ENV` | 1000000 | Items not yet in a run an environment can have before new items get a `429`. |
+
+To outgrow one process, keep `BUFFERED_TASKS_ROLE=all` on the webapp and add processes from the same image with `BUFFERED_TASKS_ROLE=consumer`, and set `BUFFERED_TASKS_SHARD_COUNT` on all of them to the new count. Consumers share the shards between them and rebalance when one joins or leaves; a consumer that stops normally hands its shards over at once, and a crashed consumer's shards are taken over after its lease runs out (about 10 seconds). `ingest` and `consumer` processes don't run the run engine's workers or replication, whatever the rest of their environment says.
+
+The Docker Compose setup and the Helm chart need no changes for the defaults. To set any of these, add them under the webapp service's `environment` in `hosting/docker/webapp/docker-compose.yml`, or in `webapp.extraEnvVars` with the Helm chart.
 
 ## Multi-Provider Object Storage
 

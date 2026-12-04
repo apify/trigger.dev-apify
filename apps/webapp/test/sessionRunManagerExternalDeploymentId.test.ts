@@ -3,6 +3,7 @@
 // schedules, and `reason: "upgrade"` drops it (or replaces it) AND persists that on the row.
 
 import { postgresTest } from "@internal/testcontainers";
+import { $transaction as realTransaction } from "@trigger.dev/database";
 import type { PrismaClient } from "@trigger.dev/database";
 import { describe, expect, vi } from "vitest";
 
@@ -20,6 +21,9 @@ const triggerState = vi.hoisted(() => ({
   result: { run: { id: "", friendlyId: "", status: "PENDING" } } as {
     run: { id: string; friendlyId: string; status: string };
   },
+  /** Runs while the run is being triggered: something another request commits meanwhile. */
+  during: undefined as (() => Promise<void>) | undefined,
+  cancelled: [] as string[],
 }));
 
 vi.mock("~/db.server", () => {
@@ -40,6 +44,15 @@ vi.mock("~/db.server", () => {
   return {
     prisma: lazyProxy(primaryHolder, "primaryHolder.client"),
     $replica: lazyProxy(primaryHolder, "primaryHolder.client"),
+    // The real shared transaction helper on the per-test writer; only the webapp wrapper's span
+    // and logging are absent.
+    $transaction: (_client: unknown, nameOrFn: unknown, fnOrOptions?: unknown, options?: unknown) =>
+      realTransaction(
+        primaryHolder.client,
+        (typeof nameOrFn === "function" ? nameOrFn : fnOrOptions) as any,
+        () => {},
+        (typeof nameOrFn === "function" ? fnOrOptions : options) as any
+      ),
   };
 });
 
@@ -67,6 +80,7 @@ vi.mock("~/v3/services/triggerTask.server", () => ({
   TriggerTaskService: class {
     async call(taskIdentifier: string, _environment: any, body: any, options: any) {
       triggerState.calls.push({ taskIdentifier, body, options });
+      await triggerState.during?.();
       return triggerState.result;
     }
   },
@@ -74,14 +88,20 @@ vi.mock("~/v3/services/triggerTask.server", () => ({
 
 vi.mock("~/v3/services/cancelTaskRun.server", () => ({
   CancelTaskRunService: class {
-    async call() {}
+    async call(run: { id: string }) {
+      triggerState.cancelled.push(run.id);
+    }
   },
 }));
 
 import { PostgresRunStore } from "@internal/run-store";
 import type { CreateRunInput } from "@internal/run-store";
 import type { AuthenticatedEnvironment } from "~/services/apiAuth.server";
-import { ensureRunForSession, swapSessionRun } from "~/services/realtime/sessionRunManager.server";
+import {
+  ensureRunForSession,
+  SessionClosedError,
+  swapSessionRun,
+} from "~/services/realtime/sessionRunManager.server";
 
 let seq = 0;
 
@@ -171,6 +191,8 @@ async function setup(prisma: PrismaClient, suffix: string) {
   primaryHolder.client = prisma;
   storeHolder.store = writerStore;
   triggerState.calls.length = 0;
+  triggerState.during = undefined;
+  triggerState.cancelled.length = 0;
   return { seed, writerStore };
 }
 
@@ -598,5 +620,224 @@ describe("session runs — external deployment id", () => {
 
     const stored = await prisma.session.findFirstOrThrow({ where: { id: session.id } });
     expect(stored.triggerConfig).toMatchObject({ externalDeploymentId: "commit-old" });
+  });
+});
+
+// A run asks to move on before the swap that started it has committed: it reads the session at the
+// old version, and the claim then misses the new one.
+describe("session runs — a swap from a run whose own swap commits meanwhile", () => {
+  // Catches: the second handover cancelling its successor and leaving the turn with no run
+  postgresTest("claims again at the new version with the same successor", async ({ prisma }) => {
+    const suffix = `back_to_back_${seq++}`;
+    const { seed, writerStore } = await setup(prisma as unknown as PrismaClient, suffix);
+
+    const firstRunId = cuidRunId(`a${seq}`);
+    const callingRunId = cuidRunId(`b${seq}`);
+    for (const [runId, name] of [
+      [firstRunId, "first"],
+      [callingRunId, "calling"],
+    ] as const) {
+      await writerStore.createRun(
+        buildCreateRunInput({
+          runId,
+          friendlyId: `run_${suffix}_${name}`,
+          organizationId: seed.organization.id,
+          projectId: seed.project.id,
+          runtimeEnvironmentId: seed.environment.id,
+        })
+      );
+    }
+    const successorId = cuidRunId(`c${seq}`);
+    triggerState.result = {
+      run: { id: successorId, friendlyId: `run_${suffix}_next`, status: "PENDING" },
+    };
+
+    const session = await prisma.session.create({
+      data: {
+        friendlyId: `session_${suffix}`,
+        type: "chat.agent",
+        projectId: seed.project.id,
+        runtimeEnvironmentId: seed.environment.id,
+        environmentType: "PRODUCTION",
+        organizationId: seed.organization.id,
+        taskIdentifier: "my-chat",
+        triggerConfig: { basePayload: {} },
+        currentRunId: firstRunId,
+        currentRunVersion: 7,
+      },
+    });
+    // The first run's swap to the calling run commits while the calling run's successor triggers.
+    triggerState.during = async () => {
+      await prisma.session.update({
+        where: { id: session.id },
+        data: { currentRunId: callingRunId, currentRunVersion: 8 },
+      });
+    };
+
+    const result = await swapSessionRun({
+      session: { ...session, currentRunId: callingRunId },
+      callingRunId,
+      environment: environmentFor(seed),
+      reason: "continuation",
+    });
+
+    expect(result).toMatchObject({ runId: successorId, swapped: true });
+    expect(triggerState.calls).toHaveLength(1);
+    const stored = await prisma.session.findFirstOrThrow({ where: { id: session.id } });
+    expect(stored).toMatchObject({ currentRunId: successorId, currentRunVersion: 9 });
+  });
+});
+
+// Catches: a failed lookup after a missed claim leaving the queued successor running beside the owner
+describe("session runs — a swap whose owner lookup fails after a missed claim", () => {
+  postgresTest("cancels the successor and throws", async ({ prisma }) => {
+    const suffix = `owner_lookup_${seq++}`;
+    const { seed, writerStore } = await setup(prisma as unknown as PrismaClient, suffix);
+
+    const ownerRunId = cuidRunId(`o${seq}`);
+    const callingRunId = cuidRunId(`k${seq}`);
+    const successorId = cuidRunId(`s${seq}`);
+    for (const [runId, name] of [
+      [ownerRunId, "owner"],
+      [callingRunId, "calling"],
+      [successorId, "next"],
+    ] as const) {
+      await writerStore.createRun(
+        buildCreateRunInput({
+          runId,
+          friendlyId: `run_${suffix}_${name}`,
+          organizationId: seed.organization.id,
+          projectId: seed.project.id,
+          runtimeEnvironmentId: seed.environment.id,
+        })
+      );
+    }
+    triggerState.result = {
+      run: { id: successorId, friendlyId: `run_${suffix}_next`, status: "PENDING" },
+    };
+
+    const session = await prisma.session.create({
+      data: {
+        friendlyId: `session_${suffix}`,
+        type: "chat.agent",
+        projectId: seed.project.id,
+        runtimeEnvironmentId: seed.environment.id,
+        environmentType: "PRODUCTION",
+        organizationId: seed.organization.id,
+        taskIdentifier: "my-chat",
+        triggerConfig: { basePayload: {} },
+        currentRunId: ownerRunId,
+        currentRunVersion: 0,
+      },
+    });
+    // After the successor is queued, the writer's next session read (the owner lookup) times out.
+    const real = primaryHolder.client;
+    triggerState.during = async () => {
+      primaryHolder.client = new Proxy(real, {
+        get(target, prop) {
+          if (prop !== "session") return target[prop];
+          return new Proxy(target.session, {
+            get(sessions, method) {
+              if (method !== "findFirst") return sessions[method];
+              return async () => {
+                primaryHolder.client = real;
+                throw new Error("writer timed out");
+              };
+            },
+          });
+        },
+      });
+    };
+
+    await expect(
+      swapSessionRun({
+        session: { ...session, currentRunId: callingRunId },
+        callingRunId,
+        environment: environmentFor(seed),
+        reason: "continuation",
+      })
+    ).rejects.toThrow("writer timed out");
+    await vi.waitFor(() => expect(triggerState.cancelled).toEqual([successorId]));
+  });
+});
+
+// The caller read the session as open, but a close committed on the writer before the run claim.
+describe("session runs — claim lost to a close", () => {
+  postgresTest("ensure throws SessionClosedError", async ({ prisma }) => {
+    const suffix = `closed_ensure_${seq++}`;
+    const { seed } = await setup(prisma as unknown as PrismaClient, suffix);
+    triggerState.result = {
+      run: { id: cuidRunId(`ce${seq}`), friendlyId: `run_${suffix}_new`, status: "PENDING" },
+    };
+
+    const session = await prisma.session.create({
+      data: {
+        friendlyId: `session_${suffix}`,
+        type: "chat.agent",
+        projectId: seed.project.id,
+        runtimeEnvironmentId: seed.environment.id,
+        environmentType: "PRODUCTION",
+        organizationId: seed.organization.id,
+        taskIdentifier: "my-chat",
+        triggerConfig: { basePayload: {} },
+        closedAt: new Date(),
+      },
+    });
+
+    const error = await ensureRunForSession({
+      session,
+      environment: environmentFor(seed),
+      reason: "continuation",
+    }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SessionClosedError);
+    expect((error as Error).name).toBe("SessionClosedError");
+    const stored = await prisma.session.findFirstOrThrow({ where: { id: session.id } });
+    expect(stored.currentRunId).toBeNull();
+  });
+
+  postgresTest("swap throws SessionClosedError", async ({ prisma }) => {
+    const suffix = `closed_swap_${seq++}`;
+    const { seed, writerStore } = await setup(prisma as unknown as PrismaClient, suffix);
+
+    const callingRunId = cuidRunId(`cs${seq}`);
+    await writerStore.createRun(
+      buildCreateRunInput({
+        runId: callingRunId,
+        friendlyId: `run_${suffix}_calling`,
+        organizationId: seed.organization.id,
+        projectId: seed.project.id,
+        runtimeEnvironmentId: seed.environment.id,
+      })
+    );
+    triggerState.result = {
+      run: { id: cuidRunId(`cs2${seq}`), friendlyId: `run_${suffix}_new`, status: "PENDING" },
+    };
+
+    const session = await prisma.session.create({
+      data: {
+        friendlyId: `session_${suffix}`,
+        type: "chat.agent",
+        projectId: seed.project.id,
+        runtimeEnvironmentId: seed.environment.id,
+        environmentType: "PRODUCTION",
+        organizationId: seed.organization.id,
+        taskIdentifier: "my-chat",
+        triggerConfig: { basePayload: {} },
+        currentRunId: callingRunId,
+        closedAt: new Date(),
+      },
+    });
+
+    const error = await swapSessionRun({
+      session,
+      callingRunId,
+      environment: environmentFor(seed),
+      reason: "manual",
+    }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SessionClosedError);
+    const stored = await prisma.session.findFirstOrThrow({ where: { id: session.id } });
+    expect(stored.currentRunId).toBe(callingRunId);
   });
 });

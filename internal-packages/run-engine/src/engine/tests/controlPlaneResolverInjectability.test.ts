@@ -175,6 +175,15 @@ describe("RunEngine controlPlaneResolver injectability", () => {
         async resolveWorkerVersion(): Promise<ResolvedWorkerVersion | null> {
           return null;
         },
+        async resolveWorkerVersionFromPrimary(): Promise<ResolvedWorkerVersion | null> {
+          return null;
+        },
+        async resolveDeploymentStatus() {
+          return null;
+        },
+        async resolveDeploymentMachine() {
+          return null;
+        },
         async assertEnvExists(): Promise<void> {},
       };
 

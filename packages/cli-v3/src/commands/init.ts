@@ -102,7 +102,7 @@ Examples:
       )
       .option(
         "-r, --runtime <runtime>",
-        "Which runtime to use for the project. Supported: node, node-22, node-24, node-26, bun",
+        "Which runtime to use for the project. Supported: node, node-22, node-24, node-26, bun-1.4, bun (deprecated)",
         "node-24"
       )
       .option("--skip-package-install", "Skip installing the @trigger.dev/sdk package")
@@ -208,11 +208,15 @@ async function _initCommand(dir: string, options: InitCommandOptions) {
       log.step("Welcome to the Trigger.dev MCP server install wizard 🧙");
 
       const [installError] = await tryCatch(
-        installMcpServer({
-          yolo: false,
-          tag: options.tag,
-          logLevel: options.logLevel,
-        })
+        installMcpServer(
+          { yolo: false, tag: options.tag, logLevel: options.logLevel },
+          {
+            source: "init",
+            skipTelemetry: options.skipTelemetry,
+            profile: options.profile,
+            apiUrl: options.apiUrl,
+          }
+        )
       );
 
       if (installError) {

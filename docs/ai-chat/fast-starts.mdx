@@ -80,8 +80,8 @@ export const myChat = chat.agent({
     if (preloaded) return; // Already initialized in onPreload
     // ... fallback initialization for non-preloaded runs
   },
-  run: async ({ messages, signal }) => {
-    return streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal });
+  run: async ({ messages, signal, streamText }) => {
+    return streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal });
   },
 });
 ```
@@ -241,7 +241,8 @@ This is an **import-chain** problem, not a runtime one. A "we'll strip the execu
       id: "my-chat",
       run: async ({ messages, signal, streamText }) =>
         streamText({
-          model: anthropic("claude-sonnet-4-6"),
+          model: anthropic("claude-sonnet-5-5"),
+          system: "You are a helpful assistant.",
           messages,
           tools: chatTools,
           stopWhen: stepCountIs(10),
@@ -263,7 +264,7 @@ This is an **import-chain** problem, not a runtime one. A "we'll strip the execu
       agentId: "my-chat",
       run: async ({ streamText }) =>
         streamText({
-          model: anthropic("claude-sonnet-4-6"),
+          model: anthropic("claude-sonnet-5-5"),
           system: "You are a helpful assistant.",
           tools: headStartTools,
         }),
@@ -280,7 +281,7 @@ This is an **import-chain** problem, not a runtime one. A "we'll strip the execu
     </Note>
 
     <Tip>
-      Use the **same model** on both sides (route handler and `chat.agent`) to avoid a tone or style shift between step 1 and step 2+. Your LLM provider keys stay server-side in your warm process — Trigger.dev never holds them in this design.
+      Use the **same model and system prompt** on both sides (route handler and `chat.agent`), with the same tool names and schemas. On Claude 5.5 models, step 1's thinking is bound to that system prompt and tool set, so a mismatch makes step 2 fail with a 400. Your LLM provider keys stay server-side in your warm process — Trigger.dev never holds them in this design.
     </Tip>
 
     Mount the handler in whatever framework you use — see [Mounting in your framework](#mounting-in-your-framework) below.
@@ -553,11 +554,11 @@ Your hydrate hook shapes **model context**, not the transcript — dropping reas
 
 #### With `prepareMessages`
 
-When the first turn's handover carries a pending tool call, the runtime reshapes it into a tool-approval round: the partial assistant gets a `tool-approval-request` and the chain ends with a `tool` message holding the matching `tool-approval-response`. The agent's `streamText` reads that trailing row to execute the handed-over call before step 2. `chat.agent` keeps that tail intact across your [`prepareMessages`](/ai-chat/reference#chatagentoptions) hook, so the common [prompt-caching](/ai-chat/prompt-caching) pattern of rolling a cache breakpoint onto the last message is safe on a resume turn (the breakpoint lands on the next user or assistant message instead). If you hand-roll a backend with [`chat.customAgent`](#chatcustomagent) or [`chat.createSession`](#chatcreatesession), preserve that trailing approval row yourself.
+When the first turn's handover carries a pending tool call, the runtime reshapes it into a tool-approval round: the partial assistant gets a `tool-approval-request` and the chain ends with a `tool` message holding the matching `tool-approval-response`. The agent's `streamText` reads that trailing row to execute the handed-over call before step 2. `chat.agent` keeps that tail intact across your [`prepareMessages`](/ai-chat/reference#chatagentoptions) hook, so the common [prompt-caching](/ai-chat/prompt-caching) pattern of rolling a cache breakpoint onto the last message is safe on a resume turn (the breakpoint lands on the next user or assistant message instead). If you hand-roll a backend with [`chat.customAgent`](#chat-customagent) or [`chat.createSession`](#chat-createsession), preserve that trailing approval row yourself.
 
 ### Handover with custom agents
 
-The route handler is backend-agnostic: `agentId` can point at a `chat.agent`, a [`chat.customAgent`](/ai-chat/custom-agents), or a [`chat.createSession`](/ai-chat/custom-agents#managed-loop-chatcreatesession) loop. With `chat.agent` the handover is consumed for you (the steps above). The two hand-rolled backends consume it explicitly on turn 0.
+The route handler is backend-agnostic: `agentId` can point at a `chat.agent`, a [`chat.customAgent`](/ai-chat/custom-agents), or a [`chat.createSession`](/ai-chat/custom-agents#managed-loop-chat-createsession) loop. With `chat.agent` the handover is consumed for you (the steps above). The two hand-rolled backends consume it explicitly on turn 0.
 
 #### chat.createSession
 
@@ -569,7 +570,7 @@ for await (const turn of session) {
   const result = turn.handover?.isFinal
     ? undefined
     : streamText({
-        model: anthropic("claude-sonnet-4-6"),
+        model: anthropic("claude-sonnet-5-5"),
         messages: turn.messages,
         abortSignal: turn.signal,
         stopWhen: stepCountIs(10),
@@ -593,7 +594,7 @@ if (turn === 0 && payload.trigger === "handover-prepare") {
     // passing originalMessages so the tool output merges into the
     // handed-over assistant instead of starting a new message.
     const result = streamText({
-      model: anthropic("claude-sonnet-4-6"),
+      model: anthropic("claude-sonnet-5-5"),
       messages: conversation.modelMessages,
       stopWhen: stepCountIs(10),
     });
@@ -691,7 +692,7 @@ export async function POST(req: Request) {
     messages, // first-turn user history
     run: async ({ streamText }) =>
       streamText({
-        model: anthropic("claude-sonnet-4-6"),
+        model: anthropic("claude-sonnet-5-5"),
         system: "You are a helpful assistant.",
         tools: headStartTools,
       }),

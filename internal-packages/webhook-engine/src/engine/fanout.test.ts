@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { containerTestWithIsolatedRedisNoClickhouse } from "@internal/testcontainers";
+import { containerTestWithIsolatedRedis } from "@internal/testcontainers";
 import type { RedisOptions } from "@internal/redis";
 import type { PrismaClient, Prisma } from "@trigger.dev/database";
 import type { StoredWebhookRoutingTarget, WebhookDeliveryTargetResult } from "@trigger.dev/core/v3";
@@ -175,7 +175,7 @@ async function ingestAccepted(
   return result;
 }
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "one endpoint fans a delivery out to a task target and a session target",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(
@@ -250,7 +250,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   }
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "per-target filters route only the targets whose filter passes and record why the others did not",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -295,8 +295,8 @@ containerTestWithIsolatedRedisNoClickhouse(
   }
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
-  "a delivery no target passes is FILTERED at ingest with no deliver job, and so is one to an endpoint with no subscribers",
+containerTestWithIsolatedRedis(
+  "a delivery no target passes is recorded FILTERED and never routed, and so is one to an endpoint with no subscribers",
   async ({ prisma, redisOptions }) => {
     const filtered = await createSharedEndpoint(prisma, [
       { type: "task", id: "paid", taskId: "paid", filter: "event.type == 'invoice.paid'" },
@@ -312,9 +312,7 @@ containerTestWithIsolatedRedisNoClickhouse(
       });
       const second = await ingestAccepted(engine, empty.opaqueId, { id: "evt_empty_1", type: "x" });
 
-      const filteredDelivery = await prisma.webhookDelivery.findFirst({
-        where: { id: first.deliveryId },
-      });
+      const filteredDelivery = await waitForStatus(prisma, first.deliveryId, ["FILTERED"]);
       expect(filteredDelivery?.status).toBe("FILTERED");
       expect(targetsOf(filteredDelivery!)).toEqual([
         {
@@ -324,14 +322,24 @@ containerTestWithIsolatedRedisNoClickhouse(
           reason: expect.stringContaining("invoice.paid"),
         },
       ]);
-      expect(await engine.isDeliveryQueued(first.deliveryId)).toBeFalsy();
+      expect(
+        await engine.isDeliveryQueued({
+          id: first.deliveryId,
+          environmentId: filtered.runtimeEnvironmentId,
+          endpointId: filtered.id,
+        })
+      ).toBeFalsy();
 
-      const emptyDelivery = await prisma.webhookDelivery.findFirst({
-        where: { id: second.deliveryId },
-      });
+      const emptyDelivery = await waitForStatus(prisma, second.deliveryId, ["FILTERED"]);
       expect(emptyDelivery?.status).toBe("FILTERED");
       expect(targetsOf(emptyDelivery!)).toEqual([]);
-      expect(await engine.isDeliveryQueued(second.deliveryId)).toBeFalsy();
+      expect(
+        await engine.isDeliveryQueued({
+          id: second.deliveryId,
+          environmentId: empty.runtimeEnvironmentId,
+          endpointId: empty.id,
+        })
+      ).toBeFalsy();
 
       await new Promise((r) => setTimeout(r, 300));
       expect(task.calls).toHaveLength(0);
@@ -341,7 +349,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   }
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a retry after a transient target failure skips the targets that already succeeded",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -384,7 +392,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   30_000
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a terminal target failure fails the delivery, names the target, and keeps the other target's success",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -432,7 +440,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   }
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "two same-agent session targets resolving to one session each append their own action",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -476,7 +484,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   }
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a replay to a session target appends again, and a replay with targetId runs only that target past its filter",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -520,6 +528,10 @@ containerTestWithIsolatedRedisNoClickhouse(
       expect(session.appended).toHaveLength(2);
       expect(session.appended[1].partId).toBe(`${replay.deliveryId}:agent-x:order-events`);
       expect(task.runsByKey.size).toBe(2);
+      // Catches: a replayed task run keyed so that it dedups onto the original run or another replay.
+      expect(task.calls.filter((c) => c.taskId === "orders").at(-1)?.idempotencyKey).toBe(
+        `${endpoint.id}:replay:${replay.deliveryId}`
+      );
 
       const single = await engine.replayDelivery({
         id: original.id,
@@ -558,7 +570,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   30_000
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a replay asks authorize about exactly the subscribers it will run, and a refusal creates nothing",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -616,7 +628,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   30_000
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a replayed subscriber that now points at another task fails instead of running",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -659,7 +671,7 @@ containerTestWithIsolatedRedisNoClickhouse(
   30_000
 );
 
-containerTestWithIsolatedRedisNoClickhouse(
+containerTestWithIsolatedRedis(
   "a replayed task subscriber redeployed as a session for the same task fails instead of delivering",
   async ({ prisma, redisOptions }) => {
     const endpoint = await createSharedEndpoint(prisma, [
@@ -707,6 +719,67 @@ containerTestWithIsolatedRedisNoClickhouse(
         expect.objectContaining({ id: "agent-x", type: "task", status: "FAILED" }),
       ]);
       expect(session.calls).toHaveLength(0);
+    } finally {
+      await engine.quit();
+    }
+  },
+  30_000
+);
+
+containerTestWithIsolatedRedis(
+  "a task gets the full event and headers on the first run, and a re-run that finds the row routes the stored event",
+  async ({ prisma, redisOptions }) => {
+    const endpoint = await createSharedEndpoint(prisma, [
+      { type: "task", id: "orders", taskId: "orders" },
+    ]);
+    // The first trigger fails transiently, so the deliver job runs again and its insert hits the
+    // existing row. Before failing it changes the stored event, so the re-run proves it routes the
+    // row's copy rather than the job's (a provider retry can queue a different request).
+    const storedEvent = { id: "evt_full_1", type: "order.created", stored: true };
+    const task = makeTaskPort((_params, call) =>
+      call === 1
+        ? prisma.webhookDelivery
+            .updateMany({
+              where: { webhookEndpointId: endpoint.id },
+              data: { parsedEvent: storedEvent },
+            })
+            .then(() => ({ success: false, errorType: "SYSTEM_ERROR", error: "busy" }))
+        : undefined
+    );
+    const engine = buildEngine(prisma, redisOptions, task.triggerTask);
+
+    try {
+      const event = {
+        id: "evt_full_1",
+        type: "order.created",
+        data: {
+          customer: { id: "cus_9", name: "Zoë", tags: ["a", "b"] },
+          lines: Array.from({ length: 200 }, (_, i) => ({ sku: `sku_${i}`, qty: i, price: 1.5 })),
+          note: null,
+          paid: true,
+        },
+      };
+      const input = signedInput(endpoint.opaqueId, event);
+      const result = await engine.ingest({
+        ...input,
+        headers: { ...input.headers, "x-custom": "kept", "user-agent": "provider/1.0" },
+      });
+      if (result.outcome !== "accepted") throw new Error(`ingest ${result.outcome}`);
+      const delivery = await waitForStatus(
+        prisma,
+        result.deliveryId,
+        ["SUCCEEDED", "FAILED"],
+        25_000
+      );
+
+      expect(delivery.status).toBe("SUCCEEDED");
+      expect(task.calls).toHaveLength(2);
+      const storedHeaders = delivery.headers as Record<string, string>;
+      expect(storedHeaders).toMatchObject({ "x-custom": "kept", "user-agent": "provider/1.0" });
+      expect(delivery.parsedEvent).toEqual(storedEvent);
+      expect(task.calls[0].payload).toEqual(event);
+      expect(task.calls[1].payload).toEqual(storedEvent);
+      for (const call of task.calls) expect(call.headers).toEqual(storedHeaders);
     } finally {
       await engine.quit();
     }

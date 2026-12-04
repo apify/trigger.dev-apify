@@ -1,10 +1,10 @@
 ---
 title: "Run updates in React"
 sidebarTitle: "Run updates"
-description: "Build progress bars, status indicators, and live dashboards by subscribing to background task updates from React components."
+description: "Build progress bars, status indicators, and live dashboards by subscribing to run updates from React components."
 ---
 
-**Subscribe to a run and your component re-renders whenever its status, metadata, or tags change.** Build progress bars, deployment monitors, or any UI that needs to reflect what a background task is doing right now.
+**Subscribe to a run and your component re-renders whenever its status, metadata, or tags change.** Build progress bars, deployment monitors, or any UI that needs to reflect what a run is doing right now.
 
 For streaming continuous data (AI tokens, file chunks), see [Streaming](/realtime/react-hooks/streams) instead.
 
@@ -38,6 +38,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>Loading…</div>;
 
   return <div>Run: {run.id}</div>;
 }
@@ -61,6 +62,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>Loading…</div>;
 
   // Now run.payload and run.output are correctly typed
 
@@ -88,6 +90,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>Loading…</div>;
 
   return <div>Run: {run.id}</div>;
 }
@@ -119,6 +122,15 @@ export function RunStatusBadge({
 
 You can skip any of: `payload`, `output`, `metadata`, `startedAt`, `delayUntil`, `queuedAt`, `expiredAt`, `completedAt`, `number`, `isTest`, `usageDurationMs`, `costInCents`, `baseCostInCents`, `ttl`, `payloadType`, `outputType`, `runTags`, `error`. The `useRealtimeRunsWithTag` hook also accepts a `skipColumns` option in the same way.
 
+By default the hook stops subscribing once the run completes. Pass `stopOnCompletion: false` to keep receiving updates after completion, for example metadata updates from child runs.
+
+```tsx
+const { run, error } = useRealtimeRun(runId, {
+  accessToken: publicAccessToken,
+  stopOnCompletion: false, // Keep receiving updates after the run completes
+});
+```
+
 See our [run object reference](/realtime/run-object) for the complete schema and [How it Works documentation](/realtime/how-it-works) for more technical details.
 
 ### useRealtimeRunsWithTag
@@ -130,8 +142,14 @@ The `useRealtimeRunsWithTag` hook allows you to subscribe to multiple runs with 
 
 import { useRealtimeRunsWithTag } from "@trigger.dev/react-hooks";
 
-export function MyComponent({ tag }: { tag: string }) {
-  const { runs, error } = useRealtimeRunsWithTag(tag);
+export function MyComponent({
+  tag,
+  publicAccessToken,
+}: {
+  tag: string;
+  publicAccessToken: string;
+}) {
+  const { runs, error } = useRealtimeRunsWithTag(tag, { accessToken: publicAccessToken });
 
   if (error) return <div>Error: {error.message}</div>;
 
@@ -151,8 +169,16 @@ To correctly type the runs payload and output, you can provide the type of your 
 import { useRealtimeRunsWithTag } from "@trigger.dev/react-hooks";
 import type { myTask } from "@/trigger/myTask";
 
-export function MyComponent({ tag }: { tag: string }) {
-  const { runs, error } = useRealtimeRunsWithTag<typeof myTask>(tag);
+export function MyComponent({
+  tag,
+  publicAccessToken,
+}: {
+  tag: string;
+  publicAccessToken: string;
+}) {
+  const { runs, error } = useRealtimeRunsWithTag<typeof myTask>(tag, {
+    accessToken: publicAccessToken,
+  });
 
   if (error) return <div>Error: {error.message}</div>;
 
@@ -174,8 +200,16 @@ If `useRealtimeRunsWithTag` could return multiple different types of tasks, you 
 import { useRealtimeRunsWithTag } from "@trigger.dev/react-hooks";
 import type { myTask1, myTask2 } from "@/trigger/myTasks";
 
-export function MyComponent({ tag }: { tag: string }) {
-  const { runs, error } = useRealtimeRunsWithTag<typeof myTask1 | typeof myTask2>(tag);
+export function MyComponent({
+  tag,
+  publicAccessToken,
+}: {
+  tag: string;
+  publicAccessToken: string;
+}) {
+  const { runs, error } = useRealtimeRunsWithTag<typeof myTask1 | typeof myTask2>(tag, {
+    accessToken: publicAccessToken,
+  });
 
   if (error) return <div>Error: {error.message}</div>;
 
@@ -198,6 +232,15 @@ export function MyComponent({ tag }: { tag: string }) {
 }
 ```
 
+You can also pass an array of tags, and use the `createdAt` option to only subscribe to runs created within a recent period. It accepts a duration string such as `"30m"` or `"1h"` and is applied when the subscription starts. The default and maximum lookback is 24 hours, so longer durations are capped at 24 hours.
+
+```tsx
+const { runs, error } = useRealtimeRunsWithTag(["user:123", "report"], {
+  accessToken: publicAccessToken,
+  createdAt: "1h", // Only runs created in the last hour
+});
+```
+
 ### useRealtimeBatch
 
 The `useRealtimeBatch` hook allows you to subscribe to a batch of runs by its the batch ID.
@@ -207,8 +250,14 @@ The `useRealtimeBatch` hook allows you to subscribe to a batch of runs by its th
 
 import { useRealtimeBatch } from "@trigger.dev/react-hooks";
 
-export function MyComponent({ batchId }: { batchId: string }) {
-  const { runs, error } = useRealtimeBatch(batchId);
+export function MyComponent({
+  batchId,
+  publicAccessToken,
+}: {
+  batchId: string;
+  publicAccessToken: string;
+}) {
+  const { runs, error } = useRealtimeBatch(batchId, { accessToken: publicAccessToken });
 
   if (error) return <div>Error: {error.message}</div>;
 
@@ -246,13 +295,12 @@ export function ProgressMonitor({
   runId: string;
   publicAccessToken: string;
 }) {
-  const { run, error, isLoading } = useRealtimeRun(runId, {
+  const { run, error } = useRealtimeRun(runId, {
     accessToken: publicAccessToken,
   });
 
-  if (isLoading) return <div>Loading run...</div>;
   if (error) return <div>Error: {error.message}</div>;
-  if (!run) return <div>Run not found</div>;
+  if (!run) return <div>Loading run...</div>;
 
   const progress = run.metadata?.progress as
     | {
@@ -589,6 +637,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>Loading…</div>;
 
   return <div>Run: {run.id}</div>;
 }
@@ -616,6 +665,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>{enabled ? "Loading…" : "Not subscribed"}</div>;
 
   return <div>Run: {run.id}</div>;
 }
@@ -648,6 +698,7 @@ export function MyComponent({
   });
 
   if (error) return <div>Error: {error.message}</div>;
+  if (!run) return <div>{enabled ? "Loading…" : "Not subscribed"}</div>;
 
   return <div>Run: {run.id}</div>;
 }

@@ -51,7 +51,7 @@ const NON_FINAL_ATTEMPT_STATUSES = [
 
 type NON_FINAL_ATTEMPT_STATUSES = (typeof NON_FINAL_ATTEMPT_STATUSES)[number];
 
-const FAILED_RUN_STATUSES = [
+export const FAILED_RUN_STATUSES = [
   "INTERRUPTED",
   "COMPLETED_WITH_ERRORS",
   "SYSTEM_FAILURE",
@@ -61,7 +61,7 @@ const FAILED_RUN_STATUSES = [
 
 type FAILED_RUN_STATUSES = (typeof FAILED_RUN_STATUSES)[number];
 
-const CANCELLABLE_RUN_STATUSES = NON_FINAL_RUN_STATUSES;
+export const CANCELLABLE_RUN_STATUSES = NON_FINAL_RUN_STATUSES;
 
 export function isFinalRunStatus(status: TaskRunStatus): boolean {
   return FINAL_RUN_STATUSES.includes(status);

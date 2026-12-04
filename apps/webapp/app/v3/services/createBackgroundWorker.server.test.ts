@@ -1,10 +1,15 @@
 import { ScheduleEngine } from "@internal/schedule-engine";
 import { containerTest } from "@internal/testcontainers";
-import type { BackgroundWorkerMetadata } from "@trigger.dev/core/v3";
+import {
+  CreateBackgroundWorkerRequestBody,
+  type BackgroundWorkerMetadata,
+} from "@trigger.dev/core/v3";
 import type { PrismaClient } from "@trigger.dev/database";
 import { describe, expect, vi } from "vitest";
 import type { AuthenticatedEnvironment } from "~/services/apiAuth.server";
 import { FEATURE_FLAG } from "~/v3/featureFlags";
+import { ServiceValidationError } from "~/v3/services/common.server";
+import { deflateSync } from "node:zlib";
 import {
   CreateBackgroundWorkerService,
   createWorkerResources,
@@ -23,7 +28,6 @@ function createTestScheduleEngine(
     worker: { concurrency: 1, disabled: true },
     distributionWindow: { seconds: 0 },
     schedulePhaseSecret: "sync-declarative-schedules-test",
-    cronSpreadFraction: 1,
     onTriggerScheduledTask: async () => ({ success: true }),
     isDevEnvironmentConnectedHandler: async () => true,
   });
@@ -105,20 +109,13 @@ function countingPrisma(prisma: PrismaClient) {
   return { client: client as unknown as PrismaClient, counts };
 }
 
-// syncDeclarativeSchedules reads environment.organizationId AND
-// environment.organization.featureFlags (the free-plan policy resolves the rollout flag from
-// the pre-loaded org). Attach a minimal organization so the fake env matches the real shape,
-// and explicitly disable the unrelated policy unless a test opts into it. A valid org override
-// also keeps these testcontainer calls from falling through to the app singleton's database.
 const asEnv = (
   env: { id: string; projectId: string; type: string; organizationId?: string },
-  organizationFeatureFlags: unknown = {
-    [FEATURE_FLAG.freeScheduleMinimumWindowEnabled]: false,
-  }
+  featureFlags: unknown = {}
 ) =>
   ({
     ...env,
-    organization: { id: env.organizationId, featureFlags: organizationFeatureFlags },
+    organization: { id: env.organizationId, featureFlags },
   }) as unknown as AuthenticatedEnvironment;
 
 function declarativeTasks(schedule: { cron: string; timezone: string; window?: string }): TasksArg {
@@ -212,9 +209,11 @@ describe("worker task creation", () => {
             slug: "duplicate-task",
             ttl: null,
             triggerSource: "STANDARD",
+            executionPolicy: null,
             queueId: queue.id,
             queueName: queue.name,
             gates: null,
+            buffer: null,
           },
         ],
         [
@@ -222,9 +221,11 @@ describe("worker task creation", () => {
             slug: "duplicate-task",
             ttl: null,
             triggerSource: "STANDARD",
+            executionPolicy: null,
             queueId: queue.id,
             queueName: queue.name,
             gates: null,
+            buffer: null,
           },
         ],
       ]);
@@ -362,6 +363,127 @@ describe("archived queues on deploy", () => {
         where: { id: undeclared.id },
       });
       expect(undeclaredAfter.archivedAt).toEqual(archivedAt);
+    }
+  );
+});
+
+describe("sandbox task registration", () => {
+  // Catches: a sandbox registering as a standard task (full access) when its config is lost or not
+  // allowed, and a rejected registration leaving a worker that a same-content retry would accept.
+  containerTest(
+    "rejects sandboxes before persisting a worker and registers them once allowed",
+    async ({ prisma }) => {
+      const { project, devEnv } = await seedProjectWithEnvs(prisma);
+      const body = (tasks: Record<string, unknown>[]) =>
+        CreateBackgroundWorkerRequestBody.parse({
+          localOnly: true,
+          engine: "V2",
+          metadata: {
+            packageVersion: "4.8.10",
+            contentHash: "sandbox-hash",
+            tasks: tasks.map((task) => ({
+              id: "coder",
+              filePath: "src/trigger/coder.ts",
+              exportName: "coder",
+              ...task,
+            })),
+          },
+        });
+      const register = (tasks: Record<string, unknown>[], flags: unknown) =>
+        new CreateBackgroundWorkerService(prisma, prisma).call(
+          project.externalRef,
+          { ...asEnv(devEnv, flags), project } as AuthenticatedEnvironment,
+          body(tasks)
+        );
+      const sandbox = { triggerSource: "sandbox", sandbox: { envVars: ["API_KEY"] } };
+      const scheduled = {
+        id: "scheduled",
+        triggerSource: "sandbox",
+        sandbox: { triggerSource: "schedule", scopes: ["write:oidc"] },
+      };
+      const enabled = { [FEATURE_FLAG.sandboxTasks]: true };
+
+      await expect(register([{ triggerSource: "sandbox" }], enabled)).rejects.toThrow(
+        /dropped its sandbox configuration/
+      );
+      await expect(register([scheduled], {})).rejects.toThrow(/not enabled for this organization/);
+      expect(await prisma.backgroundWorker.count({ where: { projectId: project.id } })).toBe(0);
+
+      const worker = await register([sandbox, scheduled], enabled);
+      const tasks = await prisma.backgroundWorkerTask.findMany({
+        where: { workerId: worker.id },
+        orderBy: { slug: "asc" },
+      });
+      const baseline = ["read:runPayloads:$run", "write:runOutputs:$run"];
+      expect(tasks).toMatchObject([
+        {
+          slug: "coder",
+          executionMode: "SANDBOX",
+          triggerSource: "STANDARD",
+          executionPolicy: { rootKey: false, scopes: baseline, envVars: ["API_KEY"] },
+        },
+        {
+          slug: "scheduled",
+          executionMode: "SANDBOX",
+          triggerSource: "SCHEDULED",
+          executionPolicy: { rootKey: false, scopes: [...baseline, "write:oidc"], envVars: [] },
+        },
+      ]);
+
+      const identifiers = await prisma.taskIdentifier.findMany({
+        where: { runtimeEnvironmentId: devEnv.id },
+        select: { slug: true, currentTriggerSource: true },
+        orderBy: { slug: "asc" },
+      });
+      expect(identifiers).toEqual([
+        { slug: "coder", currentTriggerSource: "STANDARD" },
+        { slug: "scheduled", currentTriggerSource: "SCHEDULED" },
+      ]);
+    }
+  );
+});
+
+describe("source file size limits", () => {
+  // Catches: an upload whose source inflates without bound, and a refused upload leaving rows behind.
+  containerTest(
+    "refuses oversized source before persisting anything and registers normal source",
+    async ({ prisma }) => {
+      const { project, devEnv } = await seedProjectWithEnvs(prisma);
+      const environment = { ...asEnv(devEnv), project } as AuthenticatedEnvironment;
+      const body = (contentHash: string, source: string | Buffer) =>
+        ({
+          engine: "V2",
+          metadata: {
+            contentHash,
+            tasks: [{ id: "task-a", filePath: "src/trigger/a.ts", exportName: "a" }],
+            sourceFiles: [
+              {
+                filePath: "src/trigger/a.ts",
+                contentHash: `${contentHash}-file`,
+                contents: deflateSync(source).toString("base64"),
+                taskIds: ["task-a"],
+              },
+            ],
+          },
+        }) as Parameters<CreateBackgroundWorkerService["call"]>[2];
+      const service = new CreateBackgroundWorkerService(prisma, prisma);
+
+      const error = await service
+        .call(
+          project.externalRef,
+          environment,
+          body("oversized-hash", Buffer.alloc(64 * 1024 * 1024))
+        )
+        .catch((e) => e);
+
+      expect(error).toBeInstanceOf(ServiceValidationError);
+      expect(error.status).toBe(413);
+      expect(error.message).toContain('"src/trigger/a.ts"');
+      expect(await prisma.backgroundWorker.count({ where: { projectId: project.id } })).toBe(0);
+      expect(await prisma.backgroundWorkerFile.count({ where: { projectId: project.id } })).toBe(0);
+
+      await service.call(project.externalRef, environment, body("ok-hash", "export const a = 1;"));
+      expect(await prisma.backgroundWorkerFile.count({ where: { projectId: project.id } })).toBe(1);
     }
   );
 });

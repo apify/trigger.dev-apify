@@ -3,6 +3,8 @@ import type { EnvironmentVariable } from "../app/v3/environmentVariables/reposit
 import {
   isBlacklistedVariable,
   isReservedForExternalSync,
+  MAX_ENVIRONMENT_VARIABLE_KEY_LENGTH,
+  newKeysOverMaxLength,
   removeBlacklistedVariables,
 } from "~/v3/environmentVariableRules.server";
 import { SKEW_PROTECTION_ENV_VAR_KEY } from "~/v3/vercel/vercelProjectIntegrationSchema";
@@ -18,6 +20,16 @@ describe("removeBlacklistedVariables", () => {
     const result = removeBlacklistedVariables(variables);
 
     expect(result).toEqual([{ key: "NORMAL_VAR", value: "normal" }]);
+  });
+
+  it("removes TRIGGER_RUN_TOKEN so a customer value can't replace the platform credential", () => {
+    const variables: EnvironmentVariable[] = [
+      { key: "TRIGGER_RUN_TOKEN", value: "customer-value" },
+      { key: "NORMAL_VAR", value: "normal" },
+    ];
+
+    expect(removeBlacklistedVariables(variables)).toEqual([{ key: "NORMAL_VAR", value: "normal" }]);
+    expect(isReservedForExternalSync("TRIGGER_RUN_TOKEN")).toBe(true);
   });
 
   it("should handle empty input array", () => {
@@ -105,5 +117,18 @@ describe("isReservedForExternalSync", () => {
   it("does not reserve ordinary user keys", () => {
     expect(isReservedForExternalSync("DATABASE_URL")).toBe(false);
     expect(isReservedForExternalSync("MY_API_KEY")).toBe(false);
+  });
+});
+
+describe("newKeysOverMaxLength", () => {
+  const atLimit = "K".repeat(MAX_ENVIRONMENT_VARIABLE_KEY_LENGTH);
+  const overLimit = "K".repeat(MAX_ENVIRONMENT_VARIABLE_KEY_LENGTH + 1);
+
+  it("returns new keys longer than the cap", () => {
+    expect(newKeysOverMaxLength(["API_KEY", atLimit, overLimit], new Set())).toEqual([overLimit]);
+  });
+
+  it("leaves out keys the project already has", () => {
+    expect(newKeysOverMaxLength([overLimit], new Set([overLimit]))).toEqual([]);
   });
 });

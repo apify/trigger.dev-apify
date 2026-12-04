@@ -21,7 +21,11 @@ export {
 } from "../taskContext/otelProcessors.js";
 export * from "../usage-api.js";
 export { DevUsageManager } from "../usage/devUsageManager.js";
-export { ProdUsageManager, type ProdUsageManagerOptions } from "../usage/prodUsageManager.js";
+export {
+  ProdUsageManager,
+  isUsageReportingEnabled,
+  type ProdUsageManagerOptions,
+} from "../usage/prodUsageManager.js";
 export { UsageTimeoutManager } from "../timeout/usageTimeoutManager.js";
 export { StandardMetadataManager } from "../runMetadata/manager.js";
 export { StandardWaitUntilManager } from "../waitUntil/manager.js";
@@ -37,3 +41,4 @@ export { StandardHeartbeatsManager } from "../heartbeats/manager.js";
 export { StandardRealtimeStreamsManager } from "../realtimeStreams/manager.js";
 export { StandardInputStreamManager } from "../inputStreams/manager.js";
 export { StandardSessionStreamManager } from "../sessionStreams/manager.js";
+export { StandardSignalsManager } from "../signals/manager.js";

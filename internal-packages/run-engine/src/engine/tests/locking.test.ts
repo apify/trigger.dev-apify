@@ -2,10 +2,141 @@ import { createRedisClient } from "@internal/redis";
 import { redisTest } from "@internal/testcontainers";
 import { expect } from "vitest";
 import { RunLocker, LockAcquisitionTimeoutError } from "../locking.js";
+import {
+  StoreWaitpointBlockCycleAdvanced,
+  WaitpointCompletionNotCommittedError,
+} from "../errors.js";
+import { StoreWaitpointBlockRefusedError } from "../waitpointCoordinator/storeWaitpointCoordinator.js";
 import { trace } from "@internal/tracing";
 import { Logger } from "@trigger.dev/core/logger";
 
 describe("RunLocker", () => {
+  redisTest(
+    "queued admissions preserve the distributed lock, nesting and progress after failure",
+    async ({ redisOptions }) => {
+      const options = {
+        logger: new Logger("QueuedRunLockTest", "error"),
+        tracer: trace.getTracer("QueuedRunLockTest"),
+        retryConfig: { maxAttempts: 1 },
+      };
+      const locker = new RunLocker({ ...options, redis: createRedisClient(redisOptions) });
+      const otherWorker = new RunLocker({ ...options, redis: createRedisClient(redisOptions) });
+      let release!: () => void;
+      let entered!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const ready = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const seen: number[] = [];
+      const first = locker.lockQueued("admission", "parent", async () => {
+        entered();
+        await gate;
+        await locker.lockQueued("nested-admission", "parent", async () => {
+          seen.push(0);
+        });
+        throw new Error("admission failed");
+      });
+      const admitted = Array.from({ length: 64 }, (_, i) =>
+        locker.lockQueued("admission", "parent", async () => {
+          seen.push(i + 1);
+        })
+      );
+      const settled = Promise.allSettled([first, ...admitted]);
+      try {
+        await ready;
+        await locker.lockQueued("other-parent", "different-parent", async () => {});
+        await expect(
+          otherWorker.lock("cleanup", ["parent"], async () => {})
+        ).rejects.toBeInstanceOf(LockAcquisitionTimeoutError);
+        release();
+        const results = await settled;
+        expect(results[0]).toMatchObject({
+          status: "rejected",
+          reason: new Error("admission failed"),
+        });
+        expect(results.slice(1).every((result) => result.status === "fulfilled")).toBe(true);
+        expect(seen).toEqual(Array.from({ length: 65 }, (_, i) => i));
+        await otherWorker.lock("cleanup", ["parent"], async () => {});
+      } finally {
+        release();
+        await settled;
+        await Promise.all([locker.quit(), otherWorker.quit()]);
+      }
+    }
+  );
+
+  // Catches: RunLocker ignoring the level an error declares (sending handled waitpoint-store outcomes
+  // to error reporting), or an unmarked error losing its error log.
+  redisTest(
+    "errors are logged at the level they declare; unmarked errors stay at error",
+    async ({ redisOptions }) => {
+      const logs: Record<string, unknown>[] = [];
+      Logger.onLog = (log) => logs.push(log);
+      const locker = new RunLocker({
+        redis: createRedisClient(redisOptions),
+        logger: new Logger("RunLockLevelTest", "debug"),
+        tracer: trace.getTracer("RunLockLevelTest"),
+      });
+      const levels = () =>
+        logs.filter((l) => l.message === "[RunLocker] Error locking resources").map((l) => l.level);
+      try {
+        const fence = new StoreWaitpointBlockCycleAdvanced({
+          runId: "run_1",
+          waitpointIds: ["w_1"],
+          expectedCycleAnchor: "snapshot_old",
+          currentCycleAnchor: "snapshot_new",
+        });
+        const cases: Array<[label: string, reason: unknown, level: string]> = [
+          ["cycle-advanced fence", fence, "warn"],
+          ["early uncommitted completion", new WaitpointCompletionNotCommittedError(true), "warn"],
+          ["late uncommitted completion", new WaitpointCompletionNotCommittedError(false), "error"],
+          ...(["positionOwned", "ownerGone", "stale", "terminal", "cleanupOwed"] as const).map(
+            (outcome): [string, unknown, string] => [
+              `${outcome} block refusal`,
+              new StoreWaitpointBlockRefusedError({ runId: "run_1", outcome }),
+              outcome === "positionOwned" || outcome === "ownerGone" ? "warn" : "error",
+            ]
+          ),
+          [
+            "another error marked logLevel warn",
+            Object.assign(new Error("marked elsewhere"), { logLevel: "warn" as const }),
+            "warn",
+          ],
+          [
+            "an error marked logLevel info",
+            Object.assign(new Error("marked info"), { logLevel: "info" as const }),
+            "info",
+          ],
+          [
+            "an error marked logLevel debug",
+            Object.assign(new Error("marked debug"), { logLevel: "debug" as const }),
+            "debug",
+          ],
+          [
+            "an error marked an unknown level",
+            Object.assign(new Error("marked unknown"), { logLevel: "loud" }),
+            "error",
+          ],
+          ["plain error", new Error("not expected"), "error"],
+          ["primitive rejection", "primitive reason", "error"],
+        ];
+        for (const [label, reason, level] of cases) {
+          const before = levels().length;
+          await expect(
+            locker.lock("recover", ["run_1"], () => Promise.reject(reason)),
+            label
+          ).rejects.toBe(reason);
+          expect(levels().slice(before), label).toEqual([level]);
+        }
+      } finally {
+        Logger.onLog = undefined;
+        await locker.quit();
+      }
+    }
+  );
+
   redisTest("Test acquiring a lock works", { timeout: 60_000 }, async ({ redisOptions }) => {
     const redis = createRedisClient(redisOptions);
     const logger = new Logger("RunLockTest", "debug");
@@ -135,7 +266,7 @@ describe("RunLocker", () => {
       // Now create a long-running lock
       const lockPromise1 = runLock.lock("test-lock", ["test-1"], async () => {
         // Hold the lock longer than the retry timeout
-        await new Promise((resolve) => setTimeout(resolve, 10000));
+        await new Promise((resolve) => setTimeout(resolve, 4000));
       });
 
       // Try to acquire same lock immediately - should timeout with LockAcquisitionTimeoutError
@@ -297,7 +428,7 @@ describe("RunLocker", () => {
       try {
         // Create a long-running lock that will definitely outlast the retry timeout
         const lockPromise = runLock.lock("test-lock", ["test-error"], async () => {
-          await new Promise((resolve) => setTimeout(resolve, 15000)); // Hold for 15 seconds
+          await new Promise((resolve) => setTimeout(resolve, 2000));
         });
 
         // Wait a bit to ensure the first lock is acquired
@@ -958,7 +1089,7 @@ describe("RunLocker", () => {
       try {
         // Create blocking lock with first instance - make it last much longer than retry logic
         const blockingPromise = runLock1.lock("test-lock", ["timing-test"], async () => {
-          await new Promise((resolve) => setTimeout(resolve, 15000));
+          await new Promise((resolve) => setTimeout(resolve, 3000));
         });
 
         await new Promise((resolve) => setTimeout(resolve, 200));

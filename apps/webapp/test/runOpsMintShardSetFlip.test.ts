@@ -32,6 +32,14 @@ const CATALOG_KEYS: FeatureFlagKey[] = [
   FEATURE_FLAG.mollifierEnabled,
 ];
 
+const SWITCH_KEYS: FeatureFlagKey[] = [
+  FEATURE_FLAG.runResidencyEnabled,
+  FEATURE_FLAG.runResidencyEnabledPrev,
+  FEATURE_FLAG.runResidencyEnabledFlippedAt,
+];
+
+const SWITCH_STAMPED_AT = "2026-01-01T00:00:00.000Z";
+
 // Self-hosted with the lock left on: locked flags survive omission, everything else sweeps.
 const SELF_HOSTED = { isManagedCloud: false, unlockLockedFlags: false } as const;
 
@@ -52,7 +60,11 @@ describe("applyGlobalGracedFlips — the shard-set list is stamped, not bare-wri
   postgresTest("a genuine list change stamps prev + flippedAt", async ({ prisma }) => {
     await makeSetMultipleFlags(prisma)({ [FEATURE_FLAG.runOpsMintShardSet]: "a" });
 
-    await applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" }, 60_000);
+    await applyGlobalGracedFlips(
+      prisma,
+      { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
+      () => 60_000
+    );
 
     const m = await readFlags(prisma, SET_KEYS);
     expect(m[FEATURE_FLAG.runOpsMintShardSet]).toBe("a,b");
@@ -61,7 +73,7 @@ describe("applyGlobalGracedFlips — the shard-set list is stamped, not bare-wri
   });
 
   postgresTest("a first activation stamps an empty prev, which graces it", async ({ prisma }) => {
-    await applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a" }, 60_000);
+    await applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a" }, () => 60_000);
 
     const m = await readFlags(prisma, SET_KEYS);
     expect(m[FEATURE_FLAG.runOpsMintShardSetPrev]).toBe("");
@@ -71,10 +83,18 @@ describe("applyGlobalGracedFlips — the shard-set list is stamped, not bare-wri
   postgresTest(
     "a reordered list is not a change, so the clock is not reset",
     async ({ prisma }) => {
-      await applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" }, 60_000);
+      await applyGlobalGracedFlips(
+        prisma,
+        { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
+        () => 60_000
+      );
       const first = await readFlags(prisma, SET_KEYS);
 
-      await applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "b,a" }, 60_000);
+      await applyGlobalGracedFlips(
+        prisma,
+        { [FEATURE_FLAG.runOpsMintShardSet]: "b,a" },
+        () => 60_000
+      );
       const second = await readFlags(prisma, SET_KEYS);
 
       expect(second[FEATURE_FLAG.runOpsMintShardSetFlippedAt]).toBe(
@@ -96,7 +116,7 @@ describe("applyGlobalGracedFlips — the shard-set list is stamped, not bare-wri
         [FEATURE_FLAG.runOpsMintKind]: "runOpsId",
         [FEATURE_FLAG.runOpsMintShardSet]: "a,b",
       },
-      60_000
+      () => 60_000
     );
 
     const m = await readFlags(prisma, [...SET_KEYS, ...MINT_KIND_KEYS]);
@@ -110,8 +130,8 @@ describe("applyGlobalGracedFlips — the shard-set list is stamped, not bare-wri
     await makeSetMultipleFlags(prisma)({ [FEATURE_FLAG.runOpsMintShardSet]: "a" });
 
     await Promise.all([
-      applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" }, 60_000),
-      applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,c" }, 60_000),
+      applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" }, () => 60_000),
+      applyGlobalGracedFlips(prisma, { [FEATURE_FLAG.runOpsMintShardSet]: "a,c" }, () => 60_000),
     ]);
 
     const m = await readFlags(prisma, SET_KEYS);
@@ -137,7 +157,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       requestedFlags: { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, SET_KEYS);
@@ -156,7 +176,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, SET_KEYS);
@@ -169,7 +189,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       requestedFlags: { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
     const first = await readFlags(prisma, SET_KEYS);
 
@@ -180,7 +200,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, SET_KEYS);
@@ -191,6 +211,38 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
     );
   });
 
+  // Catches: a co-submitted flag re-stamping, or dropping the stamp of, a resubmitted mint kind.
+  postgresTest(
+    "a co-submitted flag does not disturb a resubmitted mint kind",
+    async ({ prisma }) => {
+      await replaceGlobalFeatureFlags(prisma, {
+        requestedFlags: { [FEATURE_FLAG.runOpsMintKind]: "runOpsId" },
+        catalogKeys: CATALOG_KEYS,
+        ...SELF_HOSTED,
+        graceMsFor: () => 60_000,
+      });
+      const first = await readFlags(prisma, MINT_KIND_KEYS);
+
+      await replaceGlobalFeatureFlags(prisma, {
+        requestedFlags: {
+          [FEATURE_FLAG.runOpsMintKind]: "runOpsId",
+          [FEATURE_FLAG.mollifierEnabled]: true,
+        },
+        catalogKeys: CATALOG_KEYS,
+        ...SELF_HOSTED,
+        graceMsFor: () => 60_000,
+      });
+
+      const m = await readFlags(prisma, MINT_KIND_KEYS);
+      expect(m[FEATURE_FLAG.runOpsMintKind]).toBe("runOpsId");
+      expect(first[FEATURE_FLAG.runOpsMintKindFlippedAt]).toEqual(expect.any(String));
+      expect(m[FEATURE_FLAG.runOpsMintKindPrev]).toBe(first[FEATURE_FLAG.runOpsMintKindPrev]);
+      expect(m[FEATURE_FLAG.runOpsMintKindFlippedAt]).toBe(
+        first[FEATURE_FLAG.runOpsMintKindFlippedAt]
+      );
+    }
+  );
+
   postgresTest(
     "omitting the list DELETES it, so unset still turns minting off",
     async ({ prisma }) => {
@@ -200,14 +252,14 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
         requestedFlags: { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
         catalogKeys: CATALOG_KEYS,
         ...SELF_HOSTED,
-        graceMs: 60_000,
+        graceMsFor: () => 60_000,
       });
 
       await replaceGlobalFeatureFlags(prisma, {
         requestedFlags: {},
         catalogKeys: CATALOG_KEYS,
         ...SELF_HOSTED,
-        graceMs: 60_000,
+        graceMsFor: () => 60_000,
       });
 
       const m = await readFlags(prisma, SET_KEYS);
@@ -223,14 +275,14 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       requestedFlags: { [FEATURE_FLAG.runOpsMintKind]: "runOpsId" },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     await replaceGlobalFeatureFlags(prisma, {
       requestedFlags: {},
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, MINT_KIND_KEYS);
@@ -246,7 +298,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       requestedFlags: { [FEATURE_FLAG.runOpsMintShardSet]: "a,b" },
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     await replaceGlobalFeatureFlags(prisma, {
@@ -254,7 +306,7 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       catalogKeys: CATALOG_KEYS,
       isManagedCloud: false,
       unlockLockedFlags: true,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, SET_KEYS);
@@ -270,10 +322,120 @@ describe("replaceGlobalFeatureFlags — the admin page cannot bypass the stamp",
       requestedFlags: {},
       catalogKeys: CATALOG_KEYS,
       ...SELF_HOSTED,
-      graceMs: 60_000,
+      graceMsFor: () => 60_000,
     });
 
     const m = await readFlags(prisma, [FEATURE_FLAG.mollifierEnabled]);
     expect(m[FEATURE_FLAG.mollifierEnabled]).toBeUndefined();
+  });
+  // Catches: a switch change through the page written without its stamp.
+  postgresTest("a switch change through the page is stamped", async ({ prisma }) => {
+    await replaceGlobalFeatureFlags(prisma, {
+      requestedFlags: { [FEATURE_FLAG.runResidencyEnabled]: true },
+      catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+      ...SELF_HOSTED,
+      graceMsFor: () => 60_000,
+    });
+
+    const m = await readFlags(prisma, SWITCH_KEYS);
+    expect(m[FEATURE_FLAG.runResidencyEnabled]).toBe(true);
+    expect(m[FEATURE_FLAG.runResidencyEnabledPrev]).toBe(false);
+    expect(typeof m[FEATURE_FLAG.runResidencyEnabledFlippedAt]).toBe("string");
+  });
+
+  // Catches: removing an on switch deleting its stamps, or keeping them without recording on.
+  postgresTest(
+    "removing an on switch deletes it and leaves a stamp recording on",
+    async ({ prisma }) => {
+      await makeSetMultipleFlags(prisma)({
+        [FEATURE_FLAG.runResidencyEnabled]: true,
+        [FEATURE_FLAG.runResidencyEnabledPrev]: false,
+        [FEATURE_FLAG.runResidencyEnabledFlippedAt]: SWITCH_STAMPED_AT,
+      });
+
+      await replaceGlobalFeatureFlags(prisma, {
+        requestedFlags: {},
+        catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+        ...SELF_HOSTED,
+        graceMsFor: () => 60_000,
+      });
+
+      const m = await readFlags(prisma, SWITCH_KEYS);
+      expect(m[FEATURE_FLAG.runResidencyEnabled]).toBeUndefined();
+      expect(m[FEATURE_FLAG.runResidencyEnabledPrev]).toBe(true);
+      expect(m[FEATURE_FLAG.runResidencyEnabledFlippedAt]).toEqual(expect.any(String));
+      expect(m[FEATURE_FLAG.runResidencyEnabledFlippedAt]).not.toBe(SWITCH_STAMPED_AT);
+    }
+  );
+
+  // Catches: the keep-on group deleting its stamps with the primary.
+  postgresTest("removing an off switch leaves both stamp rows unchanged", async ({ prisma }) => {
+    await makeSetMultipleFlags(prisma)({
+      [FEATURE_FLAG.runResidencyEnabled]: false,
+      [FEATURE_FLAG.runResidencyEnabledPrev]: true,
+      [FEATURE_FLAG.runResidencyEnabledFlippedAt]: SWITCH_STAMPED_AT,
+    });
+
+    await replaceGlobalFeatureFlags(prisma, {
+      requestedFlags: {},
+      catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+      ...SELF_HOSTED,
+      graceMsFor: () => 60_000,
+    });
+
+    expect(await readFlags(prisma, SWITCH_KEYS)).toEqual({
+      [FEATURE_FLAG.runResidencyEnabledPrev]: true,
+      [FEATURE_FLAG.runResidencyEnabledFlippedAt]: SWITCH_STAMPED_AT,
+    });
+  });
+
+  // Catches: the switch's keep-on rule leaking into the mint kind, whose stamps go with it.
+  postgresTest(
+    "an omitted mint kind still loses its trio when the switch is omitted too",
+    async ({ prisma }) => {
+      await replaceGlobalFeatureFlags(prisma, {
+        requestedFlags: {
+          [FEATURE_FLAG.runOpsMintKind]: "runOpsId",
+          [FEATURE_FLAG.runResidencyEnabled]: true,
+        },
+        catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+        ...SELF_HOSTED,
+        graceMsFor: () => 60_000,
+      });
+
+      await replaceGlobalFeatureFlags(prisma, {
+        requestedFlags: {},
+        catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+        ...SELF_HOSTED,
+        graceMsFor: () => 60_000,
+      });
+
+      expect(await readFlags(prisma, MINT_KIND_KEYS)).toEqual({});
+      const m = await readFlags(prisma, SWITCH_KEYS);
+      expect(m[FEATURE_FLAG.runResidencyEnabled]).toBeUndefined();
+      expect(m[FEATURE_FLAG.runResidencyEnabledPrev]).toBe(true);
+    }
+  );
+
+  // Catches: an unlocked self-hosted save sweeping the switch's stamps as ordinary locked keys.
+  postgresTest("unlocking does not delete the switch's stamp rows", async ({ prisma }) => {
+    await makeSetMultipleFlags(prisma)({
+      [FEATURE_FLAG.runResidencyEnabled]: false,
+      [FEATURE_FLAG.runResidencyEnabledPrev]: true,
+      [FEATURE_FLAG.runResidencyEnabledFlippedAt]: SWITCH_STAMPED_AT,
+    });
+
+    await replaceGlobalFeatureFlags(prisma, {
+      requestedFlags: {},
+      catalogKeys: [...CATALOG_KEYS, ...SWITCH_KEYS],
+      isManagedCloud: false,
+      unlockLockedFlags: true,
+      graceMsFor: () => 60_000,
+    });
+
+    expect(await readFlags(prisma, SWITCH_KEYS)).toEqual({
+      [FEATURE_FLAG.runResidencyEnabledPrev]: true,
+      [FEATURE_FLAG.runResidencyEnabledFlippedAt]: SWITCH_STAMPED_AT,
+    });
   });
 });

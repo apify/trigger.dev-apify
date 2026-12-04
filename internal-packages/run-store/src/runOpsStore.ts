@@ -22,21 +22,27 @@ import type {
   CreateFailedRunInput,
   CreateRunInput,
   ExpireSnapshotInput,
-  FinalizeRunData,
   ForWaitpointCompletionContext,
   IdempotencyKeyRunMatch,
   LatestExecutionSnapshotRead,
+  LockedRun,
   LockRunData,
   PromotePendingVersionArgs,
   ReadClient,
   RescheduleSnapshotInput,
   RewriteDebouncedRunData,
   RunStore,
+  StateHeldCheckpointInput,
   TaskRunWithWaitpoint,
   WaitpointColocationOptions,
 } from "./types.js";
 import { Logger } from "@trigger.dev/core/logger";
-import type { SnapshotReadContext, SnapshotRoute } from "./snapshotResidency.js";
+import {
+  snapshotResidencyFromMetadata,
+  type SnapshotReadContext,
+  type SnapshotRoute,
+  type SnapshotRouteWire,
+} from "./snapshotResidency.js";
 import { isReadReplicaClient } from "./readReplicaClient.js";
 import { CONNECTED_RUNS_LIMIT } from "./PostgresRunStore.js";
 import { noopRoutingStoreMetrics, type RoutingStoreMetrics } from "./routingStoreMetrics.js";
@@ -47,6 +53,10 @@ import { boundedIn } from "@trigger.dev/database";
 // never collide with them.
 const NEW_SHARD: ShardKey = "new";
 const LEGACY_SHARD: ShardKey = "legacy";
+// The routing key of the MemoryDB store, which no Postgres shard may use.
+export const MEMORYDB_SHARD_KEY: ShardKey = "m";
+// The archive's reserved key. It is multi-char, so no id resolves to it.
+const ARCHIVE_SHARD: ShardKey = "archive";
 
 /**
  * Run-ops routing substrate for the TaskRun-core method group. Implements {@link RunStore} over a
@@ -86,6 +96,22 @@ export class UnknownShardKey extends Error {
   }
 }
 
+/**
+ * The decision whether an id-less operation also asks the store under {@link MEMORYDB_SHARD_KEY}.
+ * `bornHere()` answers whether the call creates a generation 3 run, `organizationOpens()` whether
+ * the caller's organisation opens it. Both read the caller's context, so the routing passes no
+ * argument. `archiveFlagsOn()` answers whether the caller's organisation has the archive's flag and
+ * the read path's flag on; it is asked only when an archive is registered, the gate is open and the
+ * operation is a read.
+ */
+export type MemoryDbGate = {
+  bornHere(): boolean;
+  organizationOpens(): Promise<boolean>;
+  archiveFlagsOn(): Promise<boolean>;
+};
+
+type Legs = ReadonlyArray<{ key: ShardKey; store: RunStore }>;
+
 export class RoutingRunStore implements RunStore {
   readonly #shards: ReadonlyMap<ShardKey, RunStore>;
   // Sequential probe for a lookup with no routable id. The first non-null result wins, and the LAST
@@ -95,7 +121,14 @@ export class RoutingRunStore implements RunStore {
   // duplicate id. Every merge in this class MUST use this order.
   readonly #precedence: readonly ShardKey[];
   // One entry per distinct database, in precedence order. A fan-out sum iterates this, never #shards.
-  readonly #distinctStores: ReadonlyArray<{ key: ShardKey; store: RunStore }>;
+  readonly #waitpointKeyAliasShards: ReadonlyArray<{ key: ShardKey; aliasOf?: ShardKey }>;
+  readonly #distinctStores: Legs;
+  // An id-less operation asks the store under m only when #gatedStores opens the gate.
+  readonly #memoryDbGate: MemoryDbGate | undefined;
+  readonly #hasMemoryDb: boolean;
+  readonly #storesWithoutMemoryDb: Legs;
+  // #distinctStores with the archive at its rank; undefined when no archive is registered.
+  readonly #storesWithArchive: Legs | undefined;
   // The two id-less defaults. They differ by role on purpose: a route with no id lands on the
   // steady-state home, a waitpoint read with no id lands on the legacy store.
   readonly #idlessRouteShard: ShardKey;
@@ -116,6 +149,8 @@ export class RoutingRunStore implements RunStore {
     classify?: (id: string) => Residency;
     resolveShard?: (id: string) => ShardKey;
     shards?: ReadonlyArray<{ key: ShardKey; store: RunStore; aliasOf?: ShardKey }>;
+    memoryDbGate?: MemoryDbGate;
+    archive?: RunStore;
     metrics?: RoutingStoreMetrics;
     logger?: Logger;
   }) {
@@ -124,7 +159,8 @@ export class RoutingRunStore implements RunStore {
     // "legacy" would overwrite the reserved #shards entry; a repeated custom key would appear twice
     // in #precedence and #distinctStores, so a fan-out would query one database twice.
     const shardKeys = [NEW_SHARD, LEGACY_SHARD, ...shards.map((s) => s.key)];
-    if (new Set(shardKeys).size !== shardKeys.length) {
+    const uniqueKeys = options.archive ? [...shardKeys, ARCHIVE_SHARD] : shardKeys;
+    if (new Set(uniqueKeys).size !== uniqueKeys.length) {
       throw new Error(
         "RoutingRunStore: shard keys must be unique and cannot reuse the reserved 'new' or 'legacy' keys"
       );
@@ -150,13 +186,21 @@ export class RoutingRunStore implements RunStore {
       }
     }
 
+    this.#waitpointKeyAliasShards = shards;
+
     this.#shards = new Map<ShardKey, RunStore>([
       [NEW_SHARD, options.new],
       [LEGACY_SHARD, options.legacy],
       ...shards.map((s) => [s.key, s.store] as const),
+      ...(options.archive ? [[ARCHIVE_SHARD, options.archive] as const] : []),
     ]);
 
     const gen2Keys = shards.map((s) => s.key);
+    if (options.archive) {
+      // The archive ranks directly below m, so m's row wins a merge.
+      const atM = gen2Keys.indexOf(MEMORYDB_SHARD_KEY);
+      gen2Keys.splice(atM === -1 ? gen2Keys.length : atM, 0, ARCHIVE_SHARD);
+    }
     this.#probeOrder = [NEW_SHARD, LEGACY_SHARD, ...gen2Keys];
     this.#precedence = [LEGACY_SHARD, NEW_SHARD, ...gen2Keys];
     this.#idlessRouteShard = NEW_SHARD;
@@ -179,9 +223,16 @@ export class RoutingRunStore implements RunStore {
     // an unassigned #metrics at construction, in every deployment, at boot.
     this.#metrics = options.metrics ?? noopRoutingStoreMetrics;
 
-    this.#distinctStores = this.#precedence
+    const legs = this.#precedence
       .filter((key) => !aliasedKeys.has(key))
       .map((key) => ({ key, store: this.#shards.get(key)! }));
+    // Only #gatedStores hands out the archive's leg: every call site reads #distinctStores directly
+    // when no store is under m.
+    this.#storesWithArchive = options.archive ? legs : undefined;
+    this.#distinctStores = options.archive ? legs.filter((s) => s.key !== ARCHIVE_SHARD) : legs;
+    this.#memoryDbGate = options.memoryDbGate;
+    this.#hasMemoryDb = this.#distinctStores.some((s) => s.key === MEMORYDB_SHARD_KEY);
+    this.#storesWithoutMemoryDb = this.#distinctStores.filter((s) => s.key !== MEMORYDB_SHARD_KEY);
     this.#logger = options.logger ?? new Logger("RoutingRunStore", "warn");
   }
 
@@ -325,13 +376,50 @@ export class RoutingRunStore implements RunStore {
     }
   }
 
-  // #distinctStores sorted by `order`. Shared by #probeFirst and #fanOut so every ordered walk
-  // over the distinct-store set goes through one sort.
-  #orderedLegs(order: readonly ShardKey[]): ReadonlyArray<{ key: ShardKey; store: RunStore }> {
-    const rank = new Map(order.map((key, i) => [key, i]));
-    return [...this.#distinctStores].sort(
-      (a, b) => (rank.get(a.key) ?? 0) - (rank.get(b.key) ?? 0)
+  // Whether the operation names a generation 3 id: a top-level `id`, `friendlyId` or `…Id` field of
+  // `where` (as a string, `{ equals }` or `{ in }`), or one of `ids`. Nothing nested is read.
+  #namesMemoryDbId(where: unknown, ids: ReadonlyArray<unknown> = []): boolean {
+    const candidates: unknown[] = [...ids];
+    if (where && typeof where === "object") {
+      for (const [key, value] of Object.entries(where)) {
+        if (key !== "id" && key !== "friendlyId" && !key.endsWith("Id")) continue;
+        candidates.push(value);
+        if (value && typeof value === "object") {
+          const { equals, in: list } = value as { equals?: unknown; in?: unknown };
+          candidates.push(equals, ...(Array.isArray(list) ? list : []));
+        }
+      }
+    }
+    return candidates.some(
+      (id) => typeof id === "string" && this.#shardKeyOfSafe(id) === MEMORYDB_SHARD_KEY
     );
+  }
+
+  // The legs of one id-less operation when a store is under m. The gate opens on a generation 3 id
+  // in the predicate, then `bornHere()`, then `organizationOpens()`, each asked only if the one
+  // before did not open it. A rejection of `organizationOpens()` fails the operation. An open read
+  // also asks the registered archive when `archiveFlagsOn()` resolves true; its rejection fails it too.
+  async #gatedStores(
+    where: unknown,
+    ids?: ReadonlyArray<unknown>,
+    operation: "read" | "write" = "read"
+  ): Promise<Legs> {
+    const open =
+      this.#namesMemoryDbId(where, ids) ||
+      this.#memoryDbGate?.bornHere() === true ||
+      (await this.#memoryDbGate?.organizationOpens()) === true;
+    if (!open) return this.#storesWithoutMemoryDb;
+    if (this.#storesWithArchive === undefined || operation === "write") return this.#distinctStores;
+    return (await this.#memoryDbGate?.archiveFlagsOn()) === true
+      ? this.#storesWithArchive
+      : this.#distinctStores;
+  }
+
+  // `stores` sorted by `order`. Shared by #probeFirst and #fanOut so every ordered walk over a
+  // leg list goes through one sort.
+  #orderedLegs(stores: Legs, order: readonly ShardKey[]): Legs {
+    const rank = new Map(order.map((key, i) => [key, i]));
+    return [...stores].sort((a, b) => (rank.get(a.key) ?? 0) - (rank.get(b.key) ?? 0));
   }
 
   // A lookup with no routable id. At two distinct stores this is the sequential short circuit,
@@ -339,10 +427,11 @@ export class RoutingRunStore implements RunStore {
   // a sequential walk would cost N round trips, so every leg is issued in parallel and the winner
   // comes from #precedence. `isLast` marks the leg that owns the canonical not-found throw.
   async #probeFirst<R>(
+    stores: Legs,
     fn: (store: RunStore, key: ShardKey, isLast: boolean) => Promise<R>,
     opts?: { alarmOnDuplicate?: boolean }
   ): Promise<R> {
-    const legs = this.#orderedLegs(this.#probeOrder);
+    const legs = this.#orderedLegs(stores, this.#probeOrder);
     const lastIndex = legs.length - 1;
 
     if (legs.length <= 2) {
@@ -377,12 +466,21 @@ export class RoutingRunStore implements RunStore {
     // store (runs, waitpoints, attempts, snapshots). Batches are the exception: `batchTriggerV3`
     // writes raw to the control plane while runEngine routes by id, so a batch is legitimately
     // dual-resident. Those callers pass `alarmOnDuplicate: false` so a batch on legacy + a gen-2
-    // shard is not mistaken for a violation.
+    // shard is not mistaken for a violation. A lookup with no id in its where returns a different
+    // row from each store, so only an id seen on two stores counts; a hit with no id can't be
+    // compared.
     if (hits.length > 1 && opts?.alarmOnDuplicate !== false) {
-      this.#reportDuplicateId(
-        String((hits[0]!.value as { id?: unknown })?.id ?? "unknown"),
-        hits.map((h) => h.key)
-      );
+      const keysById = new Map<string, ShardKey[]>();
+      for (const { key, value } of hits) {
+        const id = (value as { id?: unknown }).id;
+        if (typeof id !== "string") continue;
+        const keys = keysById.get(id);
+        if (keys) keys.push(key);
+        else keysById.set(id, [key]);
+      }
+      for (const [id, keys] of keysById) {
+        if (keys.length > 1) this.#reportDuplicateId(id, keys);
+      }
     }
     if (hits.length > 0) {
       // Highest authority wins: #precedence ascends, so take the last hit in that order.
@@ -402,18 +500,20 @@ export class RoutingRunStore implements RunStore {
   // Run `fn` on every DISTINCT store in parallel. `order` selects the ordering; membership is
   // always one entry per database, so an aliased key never contributes a second leg.
   #fanOut<R>(
+    stores: Legs,
     order: readonly ShardKey[],
     fn: (store: RunStore, key: ShardKey) => Promise<R>
   ): Promise<R[]> {
-    const legs = this.#orderedLegs(order);
+    const legs = this.#orderedLegs(stores, order);
     return Promise.all(legs.map(({ store, key }) => fn(store, key)));
   }
 
   // Apply `fn` to every shard and sum the counts. A sum is order-independent, so this takes no order.
   async #sumCounts(
+    stores: Legs,
     fn: (store: RunStore, key: ShardKey) => Promise<{ count: number }>
   ): Promise<Prisma.BatchPayload> {
-    const legs = await this.#fanOut(this.#probeOrder, fn);
+    const legs = await this.#fanOut(stores, this.#probeOrder, fn);
     return { count: legs.reduce((sum, leg) => sum + leg.count, 0) };
   }
 
@@ -449,8 +549,8 @@ export class RoutingRunStore implements RunStore {
   // Every distinct store other than `key`'s, in precedence order. With the compat constructor this
   // yields exactly one entry, which is why each caller may take the first. At more than two shards
   // a caller MUST fan out over all of them instead.
-  #shardsExcept(key: ShardKey): Array<{ key: ShardKey; store: RunStore }> {
-    return this.#distinctStores.filter((s) => s.key !== key);
+  #shardsExcept(stores: Legs, key: ShardKey): Array<{ key: ShardKey; store: RunStore }> {
+    return stores.filter((s) => s.key !== key);
   }
 
   // A `findRuns` caller bound to the given store (preserves `this`; the overload set isn't
@@ -512,6 +612,42 @@ export class RoutingRunStore implements RunStore {
   // failure between them rolls BOTH back. This is NOT a cross-DB transaction — the unit is co-resident
   // by construction (all writes target the one run on the one owning DB). Unclassifiable / absent id
   // falls back to NEW (the steady-state home), mirroring #routeOrNewForWrite.
+  getWaitpointKeyScope(ownerId?: string): string {
+    const key = this.#routeKeyOrDefault(ownerId);
+    this.#shardStore(key); // Reject an unconfigured owner before any key publication.
+    const canonical =
+      this.#waitpointKeyAliasShards.find((shard) => shard.key === key)?.aliasOf ?? key;
+    return canonical === NEW_SHARD || canonical === LEGACY_SHARD ? canonical : `shard:${canonical}`;
+  }
+
+  getWaitpointKeyScopes(): string[] {
+    // The archive ranks in #probeOrder for run reads only; no waitpoint key is ever published under it.
+    const scopes = this.#probeOrder
+      .filter((key) => key !== ARCHIVE_SHARD)
+      .map((key) => {
+        const canonical =
+          this.#waitpointKeyAliasShards.find((shard) => shard.key === key)?.aliasOf ?? key;
+        return canonical === NEW_SHARD || canonical === LEGACY_SHARD
+          ? canonical
+          : `shard:${canonical}`;
+      });
+    return [...new Set(scopes)];
+  }
+
+  runInWaitpointKeyTransaction<R>(
+    ownerId: string | undefined,
+    organizationId: string,
+    acceptUntil: number,
+    fn: (store: RunStore, tx: PrismaClientOrTransaction) => Promise<R>
+  ): Promise<R> {
+    return this.#routeOrNew(ownerId).runInWaitpointKeyTransaction(
+      ownerId,
+      organizationId,
+      acceptUntil,
+      fn
+    );
+  }
+
   runInTransaction<R>(
     runId: string | undefined,
     fn: (store: RunStore, tx: PrismaClientOrTransaction) => Promise<R>
@@ -637,7 +773,8 @@ export class RoutingRunStore implements RunStore {
     onPrimary: boolean
   ): Promise<unknown> {
     const method = onPrimary ? "findRunOnPrimary" : "findRun";
-    return this.#probeFirst((store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(where) : this.#distinctStores;
+    return this.#probeFirst(stores, (store) =>
       (store[method] as (...rest: unknown[]) => Promise<unknown>)(where, args)
     );
   }
@@ -733,7 +870,8 @@ export class RoutingRunStore implements RunStore {
   async #findRunsOpen(args: FindRunsArgs, client?: ReadClient): Promise<unknown[]> {
     const { args: selArgs, addedFields } = ensureProjected(args);
     const fan = widenForMerge(selArgs);
-    const legs = await this.#fanOut(this.#precedence, async (store, key) => ({
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#precedence, async (store, key) => ({
       key,
       rows: (await this.#findManyOn(store, client)(fan)) as Record<string, unknown>[],
     }));
@@ -803,7 +941,8 @@ export class RoutingRunStore implements RunStore {
     if (args.idempotencyKeys.length === 0) {
       return [];
     }
-    const legs = await this.#fanOut(this.#precedence, (store, key) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#precedence, (store, key) =>
       store
         .findRunsByIdempotencyKeys(args, RoutingRunStore.#ownPrimary(store, client))
         .then((rows) => ({ key, rows }))
@@ -881,12 +1020,22 @@ export class RoutingRunStore implements RunStore {
       if (fromNew.count > 0) {
         return fromNew;
       }
+      const stores = this.#hasMemoryDb
+        ? await this.#gatedStores(undefined, undefined, "write")
+        : this.#distinctStores;
       const rest = await Promise.all(
-        this.#shardsExcept(NEW_SHARD).map(({ store }) => store.clearIdempotencyKey(params))
+        this.#shardsExcept(stores, NEW_SHARD).map(({ store }) => store.clearIdempotencyKey(params))
       );
       return { count: rest.reduce((sum, leg) => sum + leg.count, fromNew.count) };
     }
-    return this.#sumCounts((store) => store.clearIdempotencyKey(params));
+    const stores = this.#hasMemoryDb
+      ? await this.#gatedStores(
+          undefined,
+          "byFriendlyIds" in params ? params.byFriendlyIds : undefined,
+          "write"
+        )
+      : this.#distinctStores;
+    return this.#sumCounts(stores, (store) => store.clearIdempotencyKey(params));
   }
 
   // ---------------------------------------------------------------------------
@@ -896,7 +1045,12 @@ export class RoutingRunStore implements RunStore {
 
   async startAttempt<S extends Prisma.TaskRunSelect>(
     runId: string,
-    data: { attemptNumber: number; executedAt?: Date; isWarmStart: boolean },
+    data: {
+      attemptNumber: number;
+      executedAt?: Date;
+      isWarmStart: boolean;
+      annotations?: Prisma.InputJsonValue;
+    },
     args: { select: S },
     tx?: PrismaClientOrTransaction
   ): Promise<Prisma.TaskRunGetPayload<{ select: S }>> {
@@ -930,10 +1084,14 @@ export class RoutingRunStore implements RunStore {
 
   async requeueRun<S extends Prisma.TaskRunSelect>(
     runId: string,
-    args: { select: S },
+    args: { select: S; workerQueue?: string },
     tx?: PrismaClientOrTransaction
   ): Promise<Prisma.TaskRunGetPayload<{ select: S }>> {
     return (await this.#routeForWrite(runId)).requeueRun(runId, args);
+  }
+
+  async markRunWaitpointsOnStore(runId: string): Promise<void> {
+    return (await this.#routeForWrite(runId)).markRunWaitpointsOnStore(runId);
   }
 
   async recordBulkActionMembership(
@@ -974,37 +1132,6 @@ export class RoutingRunStore implements RunStore {
     return (await this.#routeForWrite(runId)).failRunPermanently(runId, data, args);
   }
 
-  finalizeRun<S extends Prisma.TaskRunSelect>(
-    runId: string,
-    data: FinalizeRunData,
-    args: { select: S },
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{ select: S }>>;
-  finalizeRun<I extends Prisma.TaskRunInclude>(
-    runId: string,
-    data: FinalizeRunData,
-    args: { include: I },
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{ include: I }>>;
-  finalizeRun(
-    runId: string,
-    data: FinalizeRunData,
-    tx?: PrismaClientOrTransaction
-  ): Promise<TaskRun>;
-  async finalizeRun(
-    runId: string,
-    data: FinalizeRunData,
-    argsOrTx?: { select?: unknown; include?: unknown } | PrismaClientOrTransaction,
-    _tx?: PrismaClientOrTransaction
-  ): Promise<unknown> {
-    // A finalize targets an existing run — route by its id. NEVER forward the caller's control-plane
-    // tx into the routed write (§0.2); the finalize + its co-resident follow-ups need no cross-DB tx.
-    // Only the select/include projection is forwarded; any passed tx is dropped.
-    const args = selectOrIncludeArgs(argsOrTx);
-    const store = await this.#routeForWrite(runId);
-    return (store.finalizeRun as (...rest: unknown[]) => Promise<unknown>)(runId, data, args);
-  }
-
   async expireRun<S extends Prisma.TaskRunSelect>(
     runId: string,
     data: {
@@ -1035,7 +1162,7 @@ export class RoutingRunStore implements RunStore {
     runId: string,
     data: LockRunData,
     tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.TaskRunGetPayload<{}>> {
+  ): Promise<LockedRun> {
     return (await this.#routeForWrite(runId)).lockRunToWorker(runId, data);
   }
 
@@ -1151,8 +1278,12 @@ export class RoutingRunStore implements RunStore {
     if (id !== undefined) {
       // Residency-classifiable (id/friendlyId): route to the owning store and let it throw on miss.
       const store = this.#routeOrNew(id);
-      const method = onPrimary ? "findRunOrThrowOnPrimary" : "findRunOrThrow";
-      return (store[method] as (...rest: unknown[]) => Promise<unknown>)(where, args);
+      // The client goes second when there is no field list: the Postgres store reads it from there.
+      return (store.findRunOrThrow as (...rest: unknown[]) => Promise<unknown>)(
+        where,
+        ...(args === undefined ? [] : [args]),
+        onPrimary ? store.primaryReadClient : undefined
+      );
     }
     // Unclassifiable where (e.g. spanId): the run may live on either DB, so fan out NEW-first then
     // LEGACY rather than defaulting to NEW — defaulting silently misses legacy-resident runs and
@@ -1166,10 +1297,17 @@ export class RoutingRunStore implements RunStore {
     onPrimary: boolean
   ): Promise<unknown> {
     const probe = onPrimary ? "findRunOnPrimary" : "findRun";
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(where) : this.#distinctStores;
     // The last probe leg owns the canonical not-found throw when every shard misses.
-    const throwMethod = onPrimary ? "findRunOrThrowOnPrimary" : "findRunOrThrow";
-    return this.#probeFirst((store, _key, isLast) =>
-      (store[isLast ? throwMethod : probe] as (...rest: unknown[]) => Promise<unknown>)(where, args)
+    return this.#probeFirst(stores, (store, _key, isLast) =>
+      isLast
+        ? // The client goes second when there is no field list: the Postgres store reads it from there.
+          (store.findRunOrThrow as (...rest: unknown[]) => Promise<unknown>)(
+            where,
+            ...(args === undefined ? [] : [args]),
+            onPrimary ? store.primaryReadClient : undefined
+          )
+        : (store[probe] as (...rest: unknown[]) => Promise<unknown>)(where, args)
     );
   }
 
@@ -1198,30 +1336,6 @@ export class RoutingRunStore implements RunStore {
     return this.#findRunUnrouted(where, args, true);
   }
 
-  findRunOrThrowOnPrimary<S extends Prisma.TaskRunSelect>(
-    where: Prisma.TaskRunWhereInput,
-    args: { select: S }
-  ): Promise<Prisma.TaskRunGetPayload<{ select: S }>>;
-  findRunOrThrowOnPrimary<I extends Prisma.TaskRunInclude>(
-    where: Prisma.TaskRunWhereInput,
-    args: { include: I }
-  ): Promise<Prisma.TaskRunGetPayload<{ include: I }>>;
-  findRunOrThrowOnPrimary(where: Prisma.TaskRunWhereInput): Promise<TaskRun>;
-  findRunOrThrowOnPrimary(
-    where: Prisma.TaskRunWhereInput,
-    args?: { select?: unknown; include?: unknown }
-  ): Promise<unknown> {
-    const id = idFromWhere(where);
-    if (id !== undefined) {
-      const store = this.#routeOrNew(id);
-      return (store.findRunOrThrowOnPrimary as (...rest: unknown[]) => Promise<unknown>)(
-        where,
-        args
-      );
-    }
-    return this.#findRunOrThrowUnrouted(where, args, true);
-  }
-
   // ---------------------------------------------------------------------------
   // run-ops persistence (snapshots / waitpoints / implicit joins / dependents / attempts /
   // checkpoints). Mechanical residency-routing delegates so `implements RunStore` is satisfied.
@@ -1239,7 +1353,8 @@ export class RoutingRunStore implements RunStore {
 
   // Snapshot reads route by OWNING run id (a SnapshotId is a cuid, NOT classifiable). The owning
   // store hydrates `completedWaitpoints` from its own client only, so a cross-DB completing token's
-  // OUTPUT is silently missing from the resume payload — re-resolve them across BOTH DBs.
+  // OUTPUT is silently missing from the resume payload — re-resolve them across BOTH DBs. A
+  // redis-primary snapshot has no Postgres join rows, so it skips the re-resolve (and its join query).
   async findLatestExecutionSnapshot(
     runId: string,
     client?: ReadClient,
@@ -1253,7 +1368,7 @@ export class RoutingRunStore implements RunStore {
       environmentId,
       organizationId
     );
-    if (snapshot) {
+    if (snapshot && !RoutingRunStore.#isRedisPrimary(snapshot.metadata)) {
       await this.#reresolveCompletedWaitpointsCrossDb(
         snapshot as Record<string, unknown>,
         owningStore,
@@ -1261,6 +1376,15 @@ export class RoutingRunStore implements RunStore {
       );
     }
     return snapshot;
+  }
+
+  // Unsupported metadata keeps the re-resolve rather than failing the read here.
+  static #isRedisPrimary(metadata: unknown): boolean {
+    try {
+      return snapshotResidencyFromMetadata(metadata) === "redis-primary";
+    } catch {
+      return false;
+    }
   }
 
   // Recover any cross-DB completed waitpoint MISSING from the owning store's hydration. The
@@ -1318,7 +1442,8 @@ export class RoutingRunStore implements RunStore {
         organizationId
       );
     }
-    return this.#probeFirst((store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores;
+    return this.#probeFirst(stores, (store) =>
       store.findExecutionSnapshot(args, RoutingRunStore.#ownPrimary(store, client), organizationId)
     );
   }
@@ -1338,7 +1463,8 @@ export class RoutingRunStore implements RunStore {
         organizationId
       );
     }
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
       store.findManyExecutionSnapshots(
         args,
         RoutingRunStore.#ownPrimary(store, client),
@@ -1367,10 +1493,15 @@ export class RoutingRunStore implements RunStore {
     return this.#routeOrNew(runId).readSnapshotRoute(runId, organizationId);
   }
 
+  // The pending unit lives with the run's owning store, the one runInTransaction opens on.
+  async settlePendingUnit(runId: string): Promise<void> {
+    return this.#routeOrNew(runId).settlePendingUnit(runId);
+  }
+
   // The CompletedWaitpoint join co-locates with the snapshot, which co-locates with its run. When the
   // caller threads the run id (executionSnapshotSystem has it in scope), route to the run's store — no
   // fan-out. Snapshot ids are cuids (they always classify LEGACY), so absent a run id we can't route
-  // by the snapshot id and must fan out to BOTH stores and merge (like findWaitpointCompletedSnapshotIds).
+  // by the snapshot id and must fan out to BOTH stores and merge (like findWaitpointConnectedRunIds).
   async findSnapshotCompletedWaitpointIds(
     snapshotId: string,
     client?: ReadClient,
@@ -1386,7 +1517,8 @@ export class RoutingRunStore implements RunStore {
         organizationId
       );
     }
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
       store.findSnapshotCompletedWaitpointIds(
         snapshotId,
         RoutingRunStore.#ownPrimary(store, client),
@@ -1414,7 +1546,8 @@ export class RoutingRunStore implements RunStore {
         organizationId
       );
     }
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
       store.findSnapshotCompletedWaitpointIdsWithPresence(
         snapshotId,
         RoutingRunStore.#ownPrimary(store, client),
@@ -1434,23 +1567,11 @@ export class RoutingRunStore implements RunStore {
   // row on each leg. Each sub-store already caps at CONNECTED_RUNS_LIMIT, but a disjoint run set on
   // each side can still make the union exceed it, so slice again after the merge.
   async findWaitpointConnectedRunIds(waitpointId: string, client?: ReadClient): Promise<string[]> {
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
       store.findWaitpointConnectedRunIds(waitpointId, RoutingRunStore.#ownPrimary(store, client))
     );
     return uniqueStrings(legs.flat()).slice(0, CONNECTED_RUNS_LIMIT);
-  }
-
-  async findWaitpointCompletedSnapshotIds(
-    waitpointId: string,
-    client?: ReadClient
-  ): Promise<string[]> {
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
-      store.findWaitpointCompletedSnapshotIds(
-        waitpointId,
-        RoutingRunStore.#ownPrimary(store, client)
-      )
-    );
-    return uniqueStrings(legs.flat());
   }
 
   async blockRunWithWaitpointEdges(params: {
@@ -1483,7 +1604,8 @@ export class RoutingRunStore implements RunStore {
       // No run id to partition on: query every distinct store and UNION by id, matching the routed
       // path below. A drain-mirrored cuid pending on both gen-1 stores must count once, not twice —
       // summing raw counts here would reintroduce the double count this method exists to remove.
-      const legs = await this.#fanOut(this.#probeOrder, (store) =>
+      const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+      const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
         store.countPendingWaitpointsWithPresence(
           waitpointIds,
           RoutingRunStore.#ownPrimary(store, client)
@@ -1555,7 +1677,8 @@ export class RoutingRunStore implements RunStore {
     waitpointIds: string[],
     client?: ReadClient
   ): Promise<{ pendingIds: string[]; presentIds: string[] }> {
-    const legs = await this.#fanOut(this.#probeOrder, (store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#probeOrder, (store) =>
       store.countPendingWaitpointsWithPresence(
         waitpointIds,
         RoutingRunStore.#ownPrimary(store, client)
@@ -1649,14 +1772,6 @@ export class RoutingRunStore implements RunStore {
     client?: ReadClient,
     opts?: WaitpointColocationOptions
   ): Promise<Prisma.WaitpointGetPayload<T> | null> {
-    // A waitpoint's blockingTaskRuns / connectedRuns / completedExecutionSnapshots all co-locate with
-    // the RUN/snapshot, not the waitpoint (the edge + join rows are written on the run's DB). So the
-    // store that holds the waitpoint hydrates them from its own client only and MISSES a cross-DB
-    // target (engine.getWaitpoint includes blockingTaskRuns→taskRun). Strip those keys from the
-    // per-leg query and re-resolve them across BOTH DBs here, mirroring findManyTaskRunWaitpoints.
-    const { scalarArgs, relations } = splitWaitpointRelationProjection(
-      args as Record<string, unknown>
-    );
     const id = RoutingRunStore.#waitpointId((args as { where?: unknown }).where);
     // A colocated lookup (no id, resolved via `coLocateWithRunId`) is the (env,idempotencyKey) dedup
     // probe of createDateTimeWaitpoint/createManualWaitpoint: read-your-writes within the owning
@@ -1672,24 +1787,19 @@ export class RoutingRunStore implements RunStore {
     const row =
       store !== undefined
         ? ((await store.findWaitpoint(
-            scalarArgs as typeof args,
+            args,
             coLocatedDedup ? store.primaryReadClient : RoutingRunStore.#ownPrimary(store, client)
           )) as Record<string, unknown> | null)
-        : ((await this.#probeFirst((probed) =>
-            probed.findWaitpoint(
-              scalarArgs as typeof args,
-              RoutingRunStore.#ownPrimary(probed, client)
-            )
+        : ((await this.#probeFirst(
+            this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores,
+            (probed) => probed.findWaitpoint(args, RoutingRunStore.#ownPrimary(probed, client))
           )) as Record<string, unknown> | null);
-    if (row) {
-      await this.#reresolveWaitpointRelationsCrossDb(row, relations, client);
-    }
     return row as Prisma.WaitpointGetPayload<T> | null;
   }
 
   // Read-after-write on the owning store's primary. Only the unblock re-read uses this — a bare
   // `{ where: { id } }` with no relation projection — so it routes to the owning store by id and
-  // delegates, skipping the cross-DB relation re-resolution findWaitpoint does.
+  // delegates.
   async findWaitpointOnPrimary<T extends Prisma.WaitpointFindFirstArgs>(
     args: Prisma.SelectSubset<T, Prisma.WaitpointFindFirstArgs>
   ): Promise<Prisma.WaitpointGetPayload<T> | null> {
@@ -1708,25 +1818,15 @@ export class RoutingRunStore implements RunStore {
     client?: ReadClient,
     runId?: string
   ): Promise<Prisma.WaitpointGetPayload<T>[]> {
-    const { scalarArgs, relations } = splitWaitpointRelationProjection(
-      args as Record<string, unknown>
-    );
     const rows = (await this.#collectManyWaitpoints(
-      scalarArgs,
+      args as Record<string, unknown>,
       client,
       runId
     )) as Prisma.WaitpointGetPayload<T>[];
-    for (const row of rows) {
-      await this.#reresolveWaitpointRelationsCrossDb(
-        row as Record<string, unknown>,
-        relations,
-        client
-      );
-    }
     return rows;
   }
 
-  // Collect the scalar waitpoint rows (relation re-resolution happens in the caller). With a run id
+  // Collect the waitpoint rows. With a run id
   // in scope and a bounded id set, route to the run's store and fall back for ONLY the ids missing
   // there. The fallback targets come from #partitionAbsentIds: a gen-2 id to its own shard, a cuid
   // to BOTH gen-1 stores. The cuid legs are not disjoint, so the fallback rows are merged by id.
@@ -1734,7 +1834,8 @@ export class RoutingRunStore implements RunStore {
   async #collectManyWaitpoints(
     scalarArgs: Record<string, unknown>,
     client: ReadClient | undefined,
-    runId: string | undefined
+    runId: string | undefined,
+    stores?: Legs
   ): Promise<Record<string, unknown>[]> {
     if (runId !== undefined) {
       const requestedIds = idListFromWhere((scalarArgs.where ?? {}) as Prisma.TaskRunWhereInput);
@@ -1779,7 +1880,12 @@ export class RoutingRunStore implements RunStore {
     // A token mirrored onto both DBs during drain appears in BOTH legs; #mergeById dedups by id in
     // #precedence order, so the highest-authority copy wins. Without this, edge-waitpoint hydration
     // could read a stale LEGACY status and strand the run.
-    const legs = await this.#fanOut(this.#precedence, async (store, key) => ({
+    const fanStores =
+      stores ??
+      (this.#hasMemoryDb
+        ? await this.#gatedStores(scalarArgs.where, [runId])
+        : this.#distinctStores);
+    const legs = await this.#fanOut(fanStores, this.#precedence, async (store, key) => ({
       key,
       rows: (await store.findManyWaitpoints(
         scalarArgs as Prisma.WaitpointFindManyArgs,
@@ -1787,98 +1893,6 @@ export class RoutingRunStore implements RunStore {
       )) as Record<string, unknown>[],
     }));
     return this.#mergeById(legs);
-  }
-
-  // Re-resolve a waitpoint's group-A relations across BOTH DBs and attach them to `row`. Each target
-  // co-locates with the RUN/snapshot (the edge + join rows live on the run's DB), so the join is read
-  // from EACH store and the targets resolved via the router's existing both-DB fan-out. A no-op when no
-  // group-A relation was requested (the byte-identical scalar path).
-  async #reresolveWaitpointRelationsCrossDb(
-    row: Record<string, unknown>,
-    relations: Partial<Record<WaitpointRelationKey, SubProjection>>,
-    client?: ReadClient
-  ): Promise<void> {
-    const waitpointId = row.id;
-    if (typeof waitpointId !== "string") {
-      return;
-    }
-    if ("blockingTaskRuns" in relations) {
-      row.blockingTaskRuns = await this.#reresolveBlockingTaskRunsCrossDb(
-        waitpointId,
-        relations.blockingTaskRuns,
-        client
-      );
-    }
-    if ("connectedRuns" in relations) {
-      row.connectedRuns = await this.#reresolveConnectedRunsCrossDb(
-        waitpointId,
-        relations.connectedRuns,
-        client
-      );
-    }
-    if ("completedExecutionSnapshots" in relations) {
-      row.completedExecutionSnapshots = await this.#reresolveCompletedExecutionSnapshotsCrossDb(
-        waitpointId,
-        relations.completedExecutionSnapshots,
-        client
-      );
-    }
-  }
-
-  // blockingTaskRuns are the TaskRunWaitpoint edges keyed by waitpointId — already a both-DB read with
-  // an optional nested `taskRun` re-resolved cross-DB (findManyTaskRunWaitpoints). The edge co-locates
-  // with the run, so a single store misses a cross-DB run's edge; the both-DB read recovers it.
-  async #reresolveBlockingTaskRunsCrossDb(
-    waitpointId: string,
-    projection: SubProjection,
-    client?: ReadClient
-  ): Promise<unknown[]> {
-    const edgeArgs = projectionAsArgs(projection) ?? {};
-    return this.findManyTaskRunWaitpoints(
-      {
-        ...(edgeArgs as Prisma.TaskRunWaitpointFindManyArgs),
-        where: { waitpointId },
-      },
-      client
-    );
-  }
-
-  // connectedRuns: the WaitpointRunConnection join co-locates with the run, so read the connected run
-  // ids from EACH store, then resolve the TaskRun rows in ONE grouped, residency-partitioned read
-  // (`findRunsByIds`) and reorder to match `runIds` (the join's own order).
-  async #reresolveConnectedRunsCrossDb(
-    waitpointId: string,
-    projection: SubProjection,
-    client?: ReadClient
-  ): Promise<unknown[]> {
-    const runIds = await this.findWaitpointConnectedRunIds(waitpointId, client);
-    const args = projectionAsArgs(projection);
-    const findRunsByIds = (
-      this.findRunsByIds as (...rest: unknown[]) => Promise<Map<string, unknown>>
-    ).bind(this);
-    const byId = runIds.length > 0 ? await findRunsByIds(runIds, args, client) : new Map();
-    return runIds.map((id) => byId.get(id)).filter((run) => run != null);
-  }
-
-  // completedExecutionSnapshots: the CompletedWaitpoint join co-locates with the snapshot/run, so read
-  // the snapshot ids from EACH store, then resolve the snapshot rows across BOTH DBs.
-  async #reresolveCompletedExecutionSnapshotsCrossDb(
-    waitpointId: string,
-    projection: SubProjection,
-    client?: ReadClient
-  ): Promise<unknown[]> {
-    const snapshotIds = await this.findWaitpointCompletedSnapshotIds(waitpointId, client);
-    if (snapshotIds.length === 0) {
-      return [];
-    }
-    const findArgs = projectionAsArgs(projection) ?? {};
-    return this.findManyExecutionSnapshots(
-      {
-        ...(findArgs as Prisma.TaskRunExecutionSnapshotFindManyArgs),
-        where: { id: { in: boundedIn(snapshotIds) } },
-      },
-      client
-    );
   }
 
   async updateWaitpoint<T extends Prisma.WaitpointUpdateArgs>(
@@ -1897,19 +1911,6 @@ export class RoutingRunStore implements RunStore {
           ? this.#routeOrNew(opts.coLocateWithRunId)
           : await this.#resolveWaitpointStore(undefined);
     return store.updateWaitpoint(args, undefined);
-  }
-
-  async updateManyWaitpoints(
-    args: Prisma.WaitpointUpdateManyArgs,
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.BatchPayload> {
-    const id = RoutingRunStore.#waitpointId(args.where);
-    if (id !== undefined) {
-      const store = await this.#resolveWaitpointStore(id);
-      return store.updateManyWaitpoints(args, undefined);
-    }
-    // No single routable id (batch where): apply to every store and sum.
-    return this.#sumCounts((store) => store.updateManyWaitpoints(args));
   }
 
   async markWaitpointCompleted(
@@ -1950,9 +1951,10 @@ export class RoutingRunStore implements RunStore {
     // Resolve to where a CUID waitpoint ACTUALLY lives: a migrated run's waitpoint can be on NEW
     // with a LEGACY-classified id (or vice versa), so verify and fall back across the gen-1 pair
     // rather than route by id-shape alone and miss it (which leaves the blocked run stuck forever).
-    // This guard selects the store a WRITE (updateManyWaitpoints) then lands on, so it must probe
-    // each store's PRIMARY: a just-created waitpoint the replica has not caught up on would
-    // otherwise mis-resolve the owner and strand the run.
+    // This guard selects the store a WRITE (markWaitpointCompleted, as
+    // LegacyPostgresWaitpointCoordinator.complete does) then lands on, so it must probe each store's
+    // PRIMARY: a just-created waitpoint the replica has not caught up on would otherwise mis-resolve
+    // the owner and strand the run.
     if (
       await preferred.findWaitpoint({ where: { id: waitpointId } }, preferred.primaryReadClient)
     ) {
@@ -1972,18 +1974,16 @@ export class RoutingRunStore implements RunStore {
   // edge `id` — routing to where the waitpoint lives would miss an edge on the run's DB and
   // strand that run forever. Dedup is a no-op in steady state; it guards the copy→fence window.
   //
-  // The edge's `waitpoint`/`taskRun` relations can also straddle DBs (a cuid MANUAL/DATETIME token
-  // blocking a run-ops run; a drain-relocated token). A single store hydrates them from its own
+  // The edge's `waitpoint` relation can also straddle DBs (a cuid MANUAL/DATETIME token
+  // blocking a run-ops run; a drain-relocated token). A single store hydrates it from its own
   // client only → a cross-DB target resolves to null → the run hangs or its resume
-  // output is silently dropped. So the router strips those relation keys from the per-leg
-  // query (scalar edges only) and re-resolves them across BOTH stores here.
+  // output is silently dropped. So the router strips that relation key from the per-leg
+  // query (scalar edges only) and re-resolves it across BOTH stores here.
   async findManyTaskRunWaitpoints<T extends Prisma.TaskRunWaitpointFindManyArgs>(
     args: Prisma.SelectSubset<T, Prisma.TaskRunWaitpointFindManyArgs>,
     client?: ReadClient
   ): Promise<Prisma.TaskRunWaitpointGetPayload<T>[]> {
-    const { scalarArgs, waitpoint, taskRun } = splitEdgeRelationProjection(
-      args as Record<string, unknown>
-    );
+    const { scalarArgs, waitpoint } = splitEdgeRelationProjection(args as Record<string, unknown>);
 
     // An edge always co-locates with its RUN (blockRunWithWaitpointEdges routes the write by runId),
     // so a read keyed by a classifiable `taskRunId` routes to that run's store — no fan-out, no dedup.
@@ -1991,6 +1991,9 @@ export class RoutingRunStore implements RunStore {
     const taskRunId = whereFieldString(
       (args.where as { taskRunId?: Prisma.TaskRunWhereInput["id"] } | undefined)?.taskRunId
     );
+    // One gate decision per call, shared by the fan-out and the waitpoint hydration.
+    let decision: Promise<Legs> | undefined;
+    const gatedStores = () => (decision ??= this.#gatedStores(args.where));
     let edges: Record<string, unknown>[];
     if (taskRunId !== undefined) {
       const store = this.#routeOrNew(taskRunId);
@@ -1999,7 +2002,8 @@ export class RoutingRunStore implements RunStore {
         RoutingRunStore.#ownPrimary(store, client)
       )) as Record<string, unknown>[];
     } else {
-      const legs = await this.#fanOut(this.#precedence, async (store, key) => ({
+      const stores = this.#hasMemoryDb ? await gatedStores() : this.#distinctStores;
+      const legs = await this.#fanOut(stores, this.#precedence, async (store, key) => ({
         key,
         rows: (await store.findManyTaskRunWaitpoints(
           scalarArgs as typeof args,
@@ -2010,10 +2014,7 @@ export class RoutingRunStore implements RunStore {
     }
 
     if (waitpoint) {
-      await this.#hydrateEdgeWaitpointsCrossDb(edges, waitpoint, client);
-    }
-    if (taskRun) {
-      await this.#hydrateEdgeTaskRunsCrossDb(edges, taskRun, client);
+      await this.#hydrateEdgeWaitpointsCrossDb(edges, waitpoint, client, gatedStores);
     }
     return edges as Prisma.TaskRunWaitpointGetPayload<T>[];
   }
@@ -2024,16 +2025,20 @@ export class RoutingRunStore implements RunStore {
   async #hydrateEdgeWaitpointsCrossDb(
     edges: Record<string, unknown>[],
     projection: SubProjection,
-    client?: ReadClient
+    client: ReadClient | undefined,
+    gatedStores: () => Promise<Legs>
   ): Promise<void> {
     const ids = uniqueStrings(edges.map((e) => e.waitpointId));
     if (ids.length === 0) {
       return;
     }
-    const waitpoints = (await this.findManyWaitpoints(
+    const stores = this.#hasMemoryDb ? await gatedStores() : this.#distinctStores;
+    const waitpoints = await this.#collectManyWaitpoints(
       { where: { id: { in: boundedIn(ids) } } },
-      client
-    )) as Record<string, unknown>[];
+      client,
+      undefined,
+      stores
+    );
     const byId = new Map(waitpoints.map((w) => [w.id as string, w]));
     for (const edge of edges) {
       const id = edge.waitpointId as string | undefined;
@@ -2046,29 +2051,6 @@ export class RoutingRunStore implements RunStore {
         );
       }
       edge.waitpoint = applyEdgeProjection(wp ?? null, projection);
-    }
-  }
-
-  // Resolve every edge's `taskRun` from its scalar `taskRunId` in ONE grouped, residency-partitioned
-  // read (`findRunsByIds`) rather than one `findRun` per edge. A missing run is left null
-  // (display-only callers tolerate it; the blocked-run resume path keys off `waitpoint`).
-  async #hydrateEdgeTaskRunsCrossDb(
-    edges: Record<string, unknown>[],
-    projection: SubProjection,
-    client?: ReadClient
-  ): Promise<void> {
-    const ids = uniqueStrings(edges.map((e) => e.taskRunId));
-    const args = projectionAsArgs(projection);
-    // Bind to `this`: findRunsByIds reaches private members, so an unbound reference throws.
-    const findRunsByIds = (
-      this.findRunsByIds as (...rest: unknown[]) => Promise<Map<string, unknown>>
-    ).bind(this);
-    const byId =
-      ids.length > 0 ? await findRunsByIds(ids, args, client) : new Map<string, unknown>();
-    for (const edge of edges) {
-      const id = edge.taskRunId as string | undefined;
-      const run = id ? byId.get(id) : undefined;
-      edge.taskRun = applyEdgeProjection((run as Record<string, unknown>) ?? null, projection);
     }
   }
 
@@ -2085,7 +2067,10 @@ export class RoutingRunStore implements RunStore {
     if (taskRunId !== undefined) {
       return (await this.#routeOrNewForWrite(taskRunId)).deleteManyTaskRunWaitpoints(args);
     }
-    return this.#sumCounts((store) => store.deleteManyTaskRunWaitpoints(args));
+    const stores = this.#hasMemoryDb
+      ? await this.#gatedStores(args.where, undefined, "write")
+      : this.#distinctStores;
+    return this.#sumCounts(stores, (store) => store.deleteManyTaskRunWaitpoints(args));
   }
 
   findTaskRunAttempt<T extends Prisma.TaskRunAttemptFindFirstArgs>(
@@ -2108,7 +2093,8 @@ export class RoutingRunStore implements RunStore {
     args: Prisma.SelectSubset<T, Prisma.TaskRunAttemptFindFirstArgs>,
     client?: ReadClient
   ): Promise<Prisma.TaskRunAttemptGetPayload<T> | null> {
-    return this.#probeFirst((store) =>
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores;
+    return this.#probeFirst(stores, (store) =>
       store.findTaskRunAttempt(args, RoutingRunStore.#ownPrimary(store, client))
     );
   }
@@ -2145,9 +2131,22 @@ export class RoutingRunStore implements RunStore {
     );
   }
 
+  async createStateHeldCheckpoint(
+    data: StateHeldCheckpointInput,
+    ownerRunId: string,
+    snapshotRoute: SnapshotRouteWire
+  ): Promise<Prisma.TaskRunCheckpointGetPayload<{}>> {
+    const store = this.#route(ownerRunId);
+    return store.createStateHeldCheckpoint(data, ownerRunId, snapshotRoute);
+  }
+
   // ---------------------------------------------------------------------------
   // BatchTaskRun (run-ops). Route by id-shape: run-ops id→NEW, cuid→LEGACY.
   // ---------------------------------------------------------------------------
+
+  async markBatchWaitpointOnStore(batchId: string, waitpointId: string): Promise<void> {
+    return (await this.#routeForWrite(batchId)).markBatchWaitpointOnStore(batchId, waitpointId);
+  }
 
   async createBatchTaskRun(
     data: CreateBatchTaskRunData,
@@ -2190,7 +2189,11 @@ export class RoutingRunStore implements RunStore {
   ): Promise<Prisma.BatchTaskRunGetPayload<{ include: T }> | null> {
     // Never forward the caller's client verbatim (a cross-DB probe with one shared client can
     // only reach one DB); its presence resolves each leg to that store's OWN primary.
+    const stores = this.#hasMemoryDb
+      ? await this.#gatedStores(undefined, [id])
+      : this.#distinctStores;
     return this.#probeFirst(
+      stores,
       (store) => store.findBatchTaskRunById(id, args, RoutingRunStore.#ownPrimary(store, client)),
       { alarmOnDuplicate: false }
     );
@@ -2205,7 +2208,11 @@ export class RoutingRunStore implements RunStore {
   ): Promise<Prisma.BatchTaskRunGetPayload<{ include: T }> | null> {
     // Never forward the caller's client verbatim; its presence resolves each leg to that
     // store's OWN primary.
+    const stores = this.#hasMemoryDb
+      ? await this.#gatedStores(undefined, [friendlyId])
+      : this.#distinctStores;
     return this.#probeFirst(
+      stores,
       (store) =>
         store.findBatchTaskRunByFriendlyId(
           friendlyId,
@@ -2232,7 +2239,9 @@ export class RoutingRunStore implements RunStore {
   ): Promise<Prisma.BatchTaskRunGetPayload<{ include: T }> | null> {
     // Never forward the caller's client verbatim; its presence resolves each leg to that
     // store's OWN primary.
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(undefined) : this.#distinctStores;
     return this.#probeFirst(
+      stores,
       (store) =>
         store.findBatchTaskRunByIdempotencyKey(
           environmentId,
@@ -2254,7 +2263,10 @@ export class RoutingRunStore implements RunStore {
       const store = this.#routeOrNew(id);
       return store.updateManyBatchTaskRun(args, undefined);
     }
-    return this.#sumCounts((store) => store.updateManyBatchTaskRun(args));
+    const stores = this.#hasMemoryDb
+      ? await this.#gatedStores(args.where, undefined, "write")
+      : this.#distinctStores;
+    return this.#sumCounts(stores, (store) => store.updateManyBatchTaskRun(args));
   }
 
   // Items co-reside with their batch — route by `batchTaskRunId`, no fan-out.
@@ -2267,49 +2279,6 @@ export class RoutingRunStore implements RunStore {
     // resolves to the owning store's OWN primary.
     const store = this.#routeOrNew(where.batchTaskRunId);
     return store.countBatchTaskRunItems(where, RoutingRunStore.#ownPrimary(store, client));
-  }
-
-  // Route by item `id` or `batchTaskRunId` when scalar; else fan out to both and sum.
-  async updateManyBatchTaskRunItems(
-    args: Prisma.BatchTaskRunItemUpdateManyArgs,
-    tx?: PrismaClientOrTransaction
-  ): Promise<Prisma.BatchPayload> {
-    // Items co-reside with their batch; route by batchTaskRunId (residency-encoding) first. The item
-    // id is a cuid that always classifies LEGACY, so leading with it misroutes a NEW batch's items.
-    const id =
-      RoutingRunStore.#scalarField(args.where, "batchTaskRunId") ??
-      RoutingRunStore.#scalarId(args.where);
-    if (id !== undefined) {
-      const store = this.#routeOrNew(id);
-      return store.updateManyBatchTaskRunItems(args, undefined);
-    }
-    return this.#sumCounts((store) => store.updateManyBatchTaskRunItems(args));
-  }
-
-  // An item co-resides with its batch AND its child run on one DB (both FKs local), so route by
-  // batchTaskRunId (residency-encoding) first, else by taskRunId — both classify to the same store.
-  // Never forward the caller's client verbatim; its presence resolves to the owning store's OWN primary.
-  findManyBatchTaskRunItems<I extends Prisma.BatchTaskRunItemInclude = {}>(
-    where: { taskRunId?: string; batchTaskRunId?: string },
-    args?: { include?: I },
-    client?: ReadClient
-  ): Promise<Prisma.BatchTaskRunItemGetPayload<{ include: I }>[]> {
-    if (where.batchTaskRunId === undefined && where.taskRunId === undefined) {
-      throw new Error("findManyBatchTaskRunItems requires batchTaskRunId or taskRunId to route");
-    }
-    const store = this.#routeOrNew(where.batchTaskRunId ?? where.taskRunId);
-    return store.findManyBatchTaskRunItems(where, args, RoutingRunStore.#ownPrimary(store, client));
-  }
-
-  // Route by batchTaskRunId (the item co-resides with its batch). Never forward the caller's client
-  // verbatim; its presence resolves to the owning store's OWN primary.
-  findBatchTaskRunItem<I extends Prisma.BatchTaskRunItemInclude = {}>(
-    where: { batchTaskRunId: string; taskRunId?: string },
-    args?: { include?: I },
-    client?: ReadClient
-  ): Promise<Prisma.BatchTaskRunItemGetPayload<{ include: I }> | null> {
-    const store = this.#routeOrNew(where.batchTaskRunId);
-    return store.findBatchTaskRunItem(where, args, RoutingRunStore.#ownPrimary(store, client));
   }
 
   // ---------------------------------------------------------------------------
@@ -2390,7 +2359,8 @@ export class RoutingRunStore implements RunStore {
       skip: 0,
       ...(args.take != null ? { take: skip + args.take } : {}),
     };
-    const legs = await this.#fanOut(this.#precedence, async (store, key) => ({
+    const stores = this.#hasMemoryDb ? await this.#gatedStores(args.where) : this.#distinctStores;
+    const legs = await this.#fanOut(stores, this.#precedence, async (store, key) => ({
       key,
       rows: (await store.findManyWaitpointTags(
         perLeg,
@@ -2531,89 +2501,39 @@ function narrowArgsToIds(args: Record<string, unknown>, ids: string[]): Record<s
 // or undefined when not requested.
 type SubProjection = { select?: any; include?: any } | true | undefined;
 
-// Split a TaskRunWaitpoint `findMany` args into the scalar args sent to each leg (the `waitpoint`/
-// `taskRun` relation keys removed, the keying scalars + `id` ensured present) and the requested
-// relation sub-projections the router resolves cross-DB.
+// Split a TaskRunWaitpoint `findMany` args into the scalar args sent to each leg (the `waitpoint`
+// relation key removed, the keying scalars + `id` ensured present) and the requested
+// relation sub-projection the router resolves cross-DB.
 function splitEdgeRelationProjection(args: Record<string, unknown>): {
   scalarArgs: Record<string, unknown>;
   waitpoint: SubProjection;
-  taskRun: SubProjection;
 } {
   const select = args.select as Record<string, unknown> | undefined;
   const include = args.include as Record<string, unknown> | undefined;
 
-  if (select && ("waitpoint" in select || "taskRun" in select)) {
-    const { waitpoint, taskRun, ...rest } = select;
+  if (select && "waitpoint" in select) {
+    const { waitpoint, ...rest } = select;
     return {
-      // Keep `id` (dedupe) and the keying scalars (cross-DB hydration) through a narrowed select.
+      // Keep `id` (dedupe), `waitpointId` (cross-DB hydration) and `taskRunId` through a narrowed select;
+      // dropping `taskRunId` would change an edge read's statement on the control-plane database.
       scalarArgs: {
         ...args,
         select: { ...rest, id: true, waitpointId: true, taskRunId: true },
       },
       waitpoint: waitpoint as SubProjection,
-      taskRun: taskRun as SubProjection,
     };
   }
-  if (include && ("waitpoint" in include || "taskRun" in include)) {
-    const { waitpoint, taskRun, ...rest } = include;
+  if (include && "waitpoint" in include) {
+    const { waitpoint, ...rest } = include;
     const restInclude = Object.keys(rest).length > 0 ? { include: rest } : {};
     const { include: _drop, ...base } = args;
     return {
       scalarArgs: { ...base, ...restInclude },
       waitpoint: waitpoint as SubProjection,
-      taskRun: taskRun as SubProjection,
     };
   }
   // No edge relation requested: pass the args through unchanged (byte-identical scalar path).
-  return { scalarArgs: args, waitpoint: undefined, taskRun: undefined };
-}
-
-// The Waitpoint group-A relation keys whose TARGETS co-locate with the RUN/snapshot, not the
-// waitpoint, so a single store hydrates them from its own client and MISSES a cross-DB target
-// The router strips these from the per-leg query and re-resolves them across BOTH DBs.
-const WAITPOINT_RELATION_KEYS = [
-  "blockingTaskRuns",
-  "connectedRuns",
-  "completedExecutionSnapshots",
-] as const;
-type WaitpointRelationKey = (typeof WAITPOINT_RELATION_KEYS)[number];
-
-// Split a Waitpoint `findFirst`/`findMany` args into the scalar args sent to each leg (the group-A
-// relation keys removed, `id` kept so the router can re-attach) and the requested relation
-// sub-projections the router resolves cross-DB. Mirrors splitEdgeRelationProjection.
-function splitWaitpointRelationProjection(args: Record<string, unknown>): {
-  scalarArgs: Record<string, unknown>;
-  relations: Partial<Record<WaitpointRelationKey, SubProjection>>;
-} {
-  const select = args.select as Record<string, unknown> | undefined;
-  const include = args.include as Record<string, unknown> | undefined;
-  const relations: Partial<Record<WaitpointRelationKey, SubProjection>> = {};
-
-  if (select && WAITPOINT_RELATION_KEYS.some((k) => k in select)) {
-    const rest: Record<string, unknown> = { ...select };
-    for (const key of WAITPOINT_RELATION_KEYS) {
-      if (key in rest) {
-        relations[key] = rest[key] as SubProjection;
-        delete rest[key];
-      }
-    }
-    // Keep `id` so the router can re-attach the re-resolved relations to the row.
-    return { scalarArgs: { ...args, select: { ...rest, id: true } }, relations };
-  }
-  if (include && WAITPOINT_RELATION_KEYS.some((k) => k in include)) {
-    const rest: Record<string, unknown> = { ...include };
-    for (const key of WAITPOINT_RELATION_KEYS) {
-      if (key in rest) {
-        relations[key] = rest[key] as SubProjection;
-        delete rest[key];
-      }
-    }
-    const restInclude = Object.keys(rest).length > 0 ? { include: rest } : {};
-    const { include: _drop, ...base } = args;
-    return { scalarArgs: { ...base, ...restInclude }, relations };
-  }
-  // No group-A relation requested: pass through unchanged (byte-identical scalar path).
-  return { scalarArgs: args, relations };
+  return { scalarArgs: args, waitpoint: undefined };
 }
 
 // Apply an edge relation sub-projection to a hydrated row so only requested fields remain (mirrors
@@ -2632,14 +2552,6 @@ function applyEdgeProjection(
     }
   }
   return out;
-}
-
-// Convert an edge relation sub-projection into `findRun`/`findRuns`-shaped args ({select}/{include}).
-function projectionAsArgs(projection: SubProjection): { select?: any; include?: any } | undefined {
-  if (projection === true || projection === undefined) {
-    return undefined;
-  }
-  return projection;
 }
 
 function uniqueStrings(values: unknown[]): string[] {

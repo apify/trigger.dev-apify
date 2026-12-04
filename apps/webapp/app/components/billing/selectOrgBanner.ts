@@ -6,6 +6,7 @@ export enum OrgBannerKind {
   NoLimitConfigured = "no-limit",
   Upgrade = "upgrade",
   EnvironmentWarning = "env-warning",
+  CardVerification = "card-verification",
   None = "none",
 }
 
@@ -13,10 +14,20 @@ export function selectOrgBanner(input: {
   billingLimit?: BillingLimitResult;
   hasExceededFreeTier?: boolean;
   showEnvironmentWarning?: boolean;
+  deploysAwaitCardVerification?: boolean;
   /** Self-serve billing UI — hide configure-limit prompt for managed customers. */
   showSelfServe?: boolean;
+  /** Free orgs can't spend past their plan, so the configure-limit prompt doesn't apply. */
+  isFreePlan?: boolean;
 }): OrgBannerKind {
-  const { billingLimit, hasExceededFreeTier, showEnvironmentWarning, showSelfServe = true } = input;
+  const {
+    billingLimit,
+    hasExceededFreeTier,
+    showEnvironmentWarning,
+    deploysAwaitCardVerification,
+    showSelfServe = true,
+    isFreePlan = false,
+  } = input;
 
   if (billingLimit?.isConfigured) {
     const status = billingLimit.limitState.status;
@@ -32,7 +43,12 @@ export function selectOrgBanner(input: {
     return OrgBannerKind.Upgrade;
   }
 
-  if (billingLimit && !billingLimit.isConfigured && showSelfServe) {
+  // Above the billing-limit prompt, which every new Free org gets. A paused or archived environment still wins.
+  if (deploysAwaitCardVerification && !showEnvironmentWarning) {
+    return OrgBannerKind.CardVerification;
+  }
+
+  if (billingLimit && !billingLimit.isConfigured && showSelfServe && !isFreePlan) {
     return OrgBannerKind.NoLimitConfigured;
   }
 

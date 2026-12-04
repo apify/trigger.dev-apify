@@ -1,4 +1,10 @@
+import {
+  runnerIdForAttempt as getRunnerId,
+  runnerIdForRestore as getRestoreRunnerId,
+} from "@trigger.dev/core/v3/isomorphic";
 import { isMacOS, isWindows } from "std-env";
+
+export { getRestoreRunnerId, getRunnerId };
 
 export function normalizeDockerHostUrl(url: string) {
   const $url = new URL(url);
@@ -26,19 +32,17 @@ export function extractTraceparent(traceContext?: Record<string, unknown>): stri
   return undefined;
 }
 
-export function getRunnerId(runId: string, attemptNumber?: number) {
-  const parts = ["runner", runId.replace("run_", "")];
-
-  if (attemptNumber && attemptNumber > 1) {
-    parts.push(`attempt-${attemptNumber}`);
+/**
+ * The attempt a cold start's runner was created for, read back from its id (`getRunnerId`).
+ * Undefined for any other id, e.g. a restore runner's, which carries a checkpoint instead.
+ */
+export function attemptOfRunnerId(runnerId: string, runFriendlyId: string): number | undefined {
+  const base = getRunnerId(runFriendlyId);
+  if (runnerId === base) {
+    return 1;
   }
-
-  return parts.join("-");
-}
-
-/** Derive a unique runnerId for a restore cycle using the checkpoint suffix */
-export function getRestoreRunnerId(runFriendlyId: string, checkpointId: string) {
-  const runIdShort = runFriendlyId.replace("run_", "");
-  const checkpointSuffix = checkpointId.slice(-8);
-  return `runner-${runIdShort}-${checkpointSuffix}`;
+  const match = runnerId.startsWith(base)
+    ? /^-attempt-(\d+)$/.exec(runnerId.slice(base.length))
+    : null;
+  return match ? Number(match[1]) : undefined;
 }

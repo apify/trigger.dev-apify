@@ -1,7 +1,8 @@
 import { Ratelimit } from "@upstash/ratelimit";
 import type { RuntimeEnvironmentType } from "@trigger.dev/database";
 import { env } from "~/env.server";
-import { getCurrentPlan } from "~/services/platform.v3.server";
+import { type SchedulePricing } from "~/components/schedules/PurchaseSchedulesModal";
+import { getCachedPlans, getCurrentPlan } from "~/services/platform.v3.server";
 import {
   RateLimiterConfig,
   createLimiterFromConfig,
@@ -16,6 +17,11 @@ import { engine } from "~/v3/runEngine.server";
 import { getQueueSizeLimit, getQueueSizeLimitSource } from "~/v3/utils/queueLimits.server";
 import { webhookEngine } from "~/v3/webhookEngine.server";
 import { webhookLimitsFromConfig } from "~/v3/webhookLimits.server";
+import { bufferedTasksEnabled } from "~/v3/buffer/bufferedTasksFlag.server";
+import {
+  BUFFER_INGEST_RATE_LIMIT_KEY_PREFIX,
+  resolveBufferRateLimitConfig,
+} from "~/v3/buffer/bufferRateLimit.server";
 
 // Create a singleton Redis client for rate limit queries
 const rateLimitRedisClient = singleton("rateLimitQueryRedisClient", () =>
@@ -46,6 +52,8 @@ export type QuotaInfo = {
   source: "default" | "plan" | "override";
   canExceed?: boolean;
   isUpgradable?: boolean;
+  /** Shown after the limit, e.g. "per 10s" for a rate. */
+  unit?: string;
 };
 
 // Types for feature flags
@@ -56,10 +64,45 @@ export type FeatureInfo = {
   value?: string | number;
 };
 
+export function dayQuotas(input: {
+  logRetentionDays: number | null;
+  queryPeriodDays: number | null;
+  webhookDeliveryRetention: QuotaInfo | null;
+}) {
+  const days = (name: string, description: string, limit: number | null): QuotaInfo | null =>
+    limit === null
+      ? null
+      : {
+          name,
+          description,
+          limit,
+          currentUsage: 0, // Not applicable - this is a duration, not a count
+          source: "plan",
+          unit: "days",
+        };
+  return {
+    logRetentionDays: days(
+      "Log retention",
+      "Number of days logs are retained",
+      input.logRetentionDays
+    ),
+    queryPeriodDays: days(
+      "Query period",
+      "Maximum number of days a query can look back",
+      input.queryPeriodDays
+    ),
+    webhookDeliveryRetentionDays: input.webhookDeliveryRetention
+      ? { ...input.webhookDeliveryRetention, unit: "days" }
+      : null,
+  };
+}
+
 export type LimitsResult = {
   rateLimits: {
     api: RateLimitInfo;
     batch: RateLimitInfo;
+    /** Null when buffered tasks are off for the org. */
+    buffer: RateLimitInfo | null;
   };
   quotas: {
     projects: QuotaInfo;
@@ -77,6 +120,9 @@ export type LimitsResult = {
     webhookWaitersPerEnvironment: QuotaInfo | null;
     webhookWaitersPerEndpoint: QuotaInfo | null;
     webhookConcurrency: QuotaInfo | null;
+    webhookDeliveryRetentionDays: QuotaInfo | null;
+    webhookEndpointRateLimit: QuotaInfo | null;
+    webhookEnvironmentRateLimit: QuotaInfo | null;
   };
   features: {
     hasStagingEnvironment: FeatureInfo;
@@ -86,6 +132,13 @@ export type LimitsResult = {
   planName: string | null;
   organizationId: string;
   isOnTopPlan: boolean;
+  /** Set when the plan allows self-serve schedule add-on purchases. */
+  schedulePurchase: {
+    schedulePricing: SchedulePricing;
+    extraSchedules: number;
+    maxScheduleQuota: number;
+    planScheduleLimit: number;
+  } | null;
 };
 
 export class LimitsPresenter extends BasePresenter {
@@ -114,6 +167,8 @@ export class LimitsPresenter extends BasePresenter {
         apiRateLimiterConfig: true,
         batchRateLimitConfig: true,
         batchQueueConcurrencyConfig: true,
+        bufferRateLimitConfig: true,
+        featureFlags: true,
         webhookLimitsConfig: true,
         _count: {
           select: {
@@ -130,10 +185,17 @@ export class LimitsPresenter extends BasePresenter {
     const currentPlan = await getCurrentPlan(organizationId);
     const limits = currentPlan?.v3Subscription?.plan?.limits;
     const isOnTopPlan = currentPlan?.v3Subscription?.plan?.code === "v3_pro_1";
+    // Same gate as the scheduled task page's purchase button (ScheduleListPresenter).
+    // Cached because this page polls. Started now and awaited at the end so it overlaps
+    // with the queries below.
+    const plansPromise = limits?.schedules?.canExceed === true ? getCachedPlans() : undefined;
 
     // Resolve rate limit configs (org override or default)
     const apiRateLimitConfig = resolveApiRateLimitConfig(organization.apiRateLimiterConfig);
     const batchRateLimitConfig = resolveBatchRateLimitConfig(organization.batchRateLimitConfig);
+    const bufferRateLimitConfig = bufferedTasksEnabled(organization.featureFlags)
+      ? resolveBufferRateLimitConfig(organization.bufferRateLimitConfig)
+      : null;
 
     // Resolve batch concurrency config
     const batchConcurrencyConfig = resolveBatchConcurrencyConfig(
@@ -148,7 +210,10 @@ export class LimitsPresenter extends BasePresenter {
       ? await webhookEngine.countLiveWaiters(environmentId).catch(() => 0)
       : 0;
     const webhookQuota = (
-      key: keyof typeof webhookLimits.limits,
+      key: Exclude<
+        keyof typeof webhookLimits.limits,
+        "deliveryRetentionStrict" | "deliveryStorageDays"
+      >,
       name: string,
       description: string,
       currentUsage: number
@@ -217,6 +282,14 @@ export class LimitsPresenter extends BasePresenter {
       environmentId,
       batchRateLimitConfig
     );
+    // The buffer ingest limiter keys its bucket by environment ID, under its own prefix.
+    const bufferRateLimitTokens = bufferRateLimitConfig
+      ? await getRateLimitRemainingTokens(
+          BUFFER_INGEST_RATE_LIMIT_KEY_PREFIX,
+          environmentId,
+          bufferRateLimitConfig
+        )
+      : null;
 
     // Get current queue size for this environment
 
@@ -244,11 +317,33 @@ export class LimitsPresenter extends BasePresenter {
     const metricWidgetsPerDashboardLimit = limits?.metricWidgetsPerDashboard?.number ?? null;
     const queryPeriodDaysLimit = limits?.queryPeriodDays?.number ?? null;
     const includedUsage = limits?.includedUsage ?? null;
+    const dayQuotaSet = dayQuotas({
+      logRetentionDays: logRetentionDaysLimit,
+      queryPeriodDays: queryPeriodDaysLimit,
+      webhookDeliveryRetention: webhookQuota(
+        "deliveryRetentionDays",
+        "Webhook delivery retention",
+        "Number of days of webhook deliveries you can see, including their bodies and headers.",
+        0
+      ),
+    });
     const hasStagingEnvironment = limits?.hasStagingEnvironment ?? false;
     const supportLevel = limits?.support ?? "community";
 
+    const schedulePricing = (await plansPromise)?.addOnPricing.schedules ?? null;
+    const extraSchedules = currentPlan?.v3Subscription?.addOns?.schedules?.purchased ?? 0;
+
     return {
       isOnTopPlan,
+      schedulePurchase:
+        schedulePricing && schedulesLimit !== null
+          ? {
+              schedulePricing,
+              extraSchedules,
+              maxScheduleQuota: currentPlan?.v3Subscription?.addOns?.schedules?.quota ?? 0,
+              planScheduleLimit: schedulesLimit - extraSchedules,
+            }
+          : null,
       rateLimits: {
         api: {
           name: "API rate limit",
@@ -262,6 +357,15 @@ export class LimitsPresenter extends BasePresenter {
           config: batchRateLimitConfig,
           currentTokens: batchRateLimitTokens,
         },
+        buffer: bufferRateLimitConfig
+          ? {
+              name: "Buffered tasks ingest rate limit",
+              description:
+                "Items added to buffered tasks, one token per item. Separate from the API rate limit.",
+              config: bufferRateLimitConfig,
+              currentTokens: bufferRateLimitTokens,
+            }
+          : null,
       },
       quotas: {
         projects: {
@@ -320,16 +424,7 @@ export class LimitsPresenter extends BasePresenter {
                 isUpgradable: true,
               }
             : null,
-        logRetentionDays:
-          logRetentionDaysLimit !== null
-            ? {
-                name: "Log retention",
-                description: "Number of days logs are retained",
-                limit: logRetentionDaysLimit,
-                currentUsage: 0, // Not applicable - this is a duration, not a count
-                source: "plan",
-              }
-            : null,
+        logRetentionDays: dayQuotaSet.logRetentionDays,
         realtimeConnections:
           realtimeConnectionsLimit !== null
             ? {
@@ -384,16 +479,7 @@ export class LimitsPresenter extends BasePresenter {
                 isUpgradable: true,
               }
             : null,
-        queryPeriodDays:
-          queryPeriodDaysLimit !== null
-            ? {
-                name: "Query period",
-                description: "Maximum number of days a query can look back",
-                limit: queryPeriodDaysLimit,
-                currentUsage: 0, // Not applicable - this is a duration, not a count
-                source: "plan",
-              }
-            : null,
+        queryPeriodDays: dayQuotaSet.queryPeriodDays,
         webhookWaitersPerEnvironment: webhookQuota(
           "maxWaitersPerEnvironment",
           "Webhook waiters",
@@ -412,6 +498,29 @@ export class LimitsPresenter extends BasePresenter {
           "Maximum webhook deliveries and waiter resumes being processed at once in this environment. More wait their turn.",
           0
         ),
+        webhookDeliveryRetentionDays: dayQuotaSet.webhookDeliveryRetentionDays,
+        webhookEndpointRateLimit: (() => {
+          const quota = webhookQuota(
+            "endpointRateLimitTokens",
+            "Webhook endpoint rate limit",
+            `Requests one webhook endpoint accepts every ${webhookLimits.limits.endpointRateLimitWindowSeconds.toLocaleString()} seconds. More get a 429 with Retry-After.`,
+            0
+          );
+          return quota
+            ? { ...quota, unit: `per ${webhookLimits.limits.endpointRateLimitWindowSeconds}s` }
+            : null;
+        })(),
+        webhookEnvironmentRateLimit: (() => {
+          const quota = webhookQuota(
+            "environmentRateLimitTokens",
+            "Webhook environment rate limit",
+            `Tokens all of an environment's webhook endpoints accept every ${webhookLimits.limits.environmentRateLimitWindowSeconds.toLocaleString()} seconds. A request costs one token per started 64 KiB of body. More get a 429 with Retry-After.`,
+            0
+          );
+          return quota
+            ? { ...quota, unit: `per ${webhookLimits.limits.environmentRateLimitWindowSeconds}s` }
+            : null;
+        })(),
       },
       features: {
         hasStagingEnvironment: {

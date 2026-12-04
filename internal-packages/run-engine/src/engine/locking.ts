@@ -73,6 +73,7 @@ export class RunLocker {
   private activeManualContexts: Map<string, ManualLockContext> = new Map();
   private lockDurationHistogram: Histogram;
   private retryConfig: Required<LockRetryConfig>;
+  private queuedLocks?: Map<string, Promise<void>>;
   private duration: number;
   private automaticExtensionThreshold: number;
 
@@ -140,6 +141,31 @@ export class RunLocker {
     }
   }
 
+  /** Queue same-process admissions before competing for the distributed lock.
+   * Each admission still reacquires the lock, so lifecycle cleanup can run between items.
+   * Only enabled waitpoint legacy admission opts in; ordinary locking is unchanged.
+   */
+  async lockQueued<T>(name: string, resource: string, routine: () => Promise<T>): Promise<T> {
+    if (this.asyncLocalStorage.getStore()?.resources === resource) {
+      return this.lock(name, [resource], routine);
+    }
+    this.queuedLocks ??= new Map();
+    const queue = this.queuedLocks;
+    const previous = queue.get(resource);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    queue.set(resource, current);
+    try {
+      await previous;
+      return await this.lock(name, [resource], routine);
+    } finally {
+      release();
+      if (queue.get(resource) === current) queue.delete(resource);
+    }
+  }
+
   /** Locks resources using RedLock. It won't lock again if we're already inside a lock with the same resources. */
   async lock<T>(
     name: string,
@@ -182,7 +208,15 @@ export class RunLocker {
             [SemanticAttributes.LOCK_SUCCESS]: "false",
           });
 
-          this.logger.error("[RunLocker] Error locking resources", {
+          // Log at the level the error declares (`logLevel`), as the redis-worker does. An unmarked
+          // error, an unknown level or a non-object rejection is logged at error as before.
+          const declared =
+            typeof error === "object" && error !== null && "logLevel" in error
+              ? error.logLevel
+              : undefined;
+          const level =
+            declared === "warn" || declared === "info" || declared === "debug" ? declared : "error";
+          this.logger[level]("[RunLocker] Error locking resources", {
             error,
             resources,
             duration: this.duration,

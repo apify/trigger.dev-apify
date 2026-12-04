@@ -1,4 +1,6 @@
 export { RunEngine } from "./engine/index.js";
+export { retrySettingsFromLockedConfig } from "./engine/retrying.js";
+export type { DeploymentStatusMode } from "./engine/types.js";
 // The engine's shutdown executor and its strict/best-effort gate. Exported so a caller that owns a
 // resource the engine writes to can compose the same drain semantics instead of restating them.
 export {
@@ -14,12 +16,15 @@ export type {
   ShutdownOperation,
 } from "./engine/shutdown.js";
 export {
+  ExecutionSnapshotNotFoundError,
+  LatestExecutionSnapshotNotFoundError,
   RunDuplicateIdempotencyKeyError,
   RunOneTimeUseTokenError,
   ServiceValidationError as EngineServiceValidationError,
   WaitpointCompletionGuardArmedError,
   isWaitpointCompletionGuardArmedError,
 } from "./engine/errors.js";
+export { LockAcquisitionTimeoutError } from "./engine/locking.js";
 export type { EventBusEventArgs, EventBusEvents } from "./engine/eventBus.js";
 export { PARKED_ON_EXTERNAL_DEPLOYMENT_STATUS_REASON } from "./engine/systems/pendingVersionSystem.js";
 export type { AuthenticatedEnvironment } from "./shared/index.js";
@@ -34,6 +39,8 @@ export { PassthroughControlPlaneResolver } from "./engine/controlPlaneResolver.j
 export type {
   ControlPlaneResolver,
   EnvDeletionState,
+  ResolvedDeploymentMachine,
+  ResolvedDeploymentStatus,
   ResolvedEngineEnv,
   ResolvedAuthenticatedEnv,
   ResolvedWorkerVersion,
@@ -61,6 +68,7 @@ export type {
 // stays disabled by default until then.
 export {
   DEFAULT_TERMINAL_RETENTION_MS,
+  MAX_INLINE_COMPLETION_OUTPUT_BYTES,
   WaitpointCompletionConflictError,
   WaitpointNotFoundError,
   WaitpointStoreCoordinator,
@@ -92,6 +100,10 @@ export type {
   WaitpointStoreCoordinatorOptions,
   WatcherEntry,
 } from "./engine/waitpointCoordinator/storeCoordinator.js";
+export {
+  StoreWaitpointCoordinator,
+  isStandaloneStoreWaitpoint,
+} from "./engine/waitpointCoordinator/storeWaitpointCoordinator.js";
 export { WaitpointFanoutWorker } from "./engine/waitpointCoordinator/fanoutWorker.js";
 export type {
   FanoutTickSummary,
@@ -113,6 +125,11 @@ export {
   FANOUT_PARTITION_COUNT,
   WaitpointKeyTagError,
 } from "./engine/waitpointCoordinator/keys.js";
-export { createCompletedWaitpointResolver } from "./engine/systems/completedWaitpointResolver.js";
+export {
+  createCompletedWaitpointResolver,
+  createStoreRunCompletedWaitpointResolver,
+} from "./engine/systems/completedWaitpointResolver.js";
 export { enhanceExecutionSnapshotWithWaitpoints } from "./engine/systems/executionSnapshotSystem.js";
 export { parseGates, type ParsedGate } from "./engine/gateParsing.js";
+
+export { createWaitpointResultRunStore } from "./engine/systems/waitpointResultRunStore.js";

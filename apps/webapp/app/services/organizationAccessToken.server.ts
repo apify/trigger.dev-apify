@@ -1,3 +1,4 @@
+import type { OrganizationAccessTokenType } from "@trigger.dev/database";
 import { z } from "zod";
 import { prisma } from "~/db.server";
 import { logger } from "./logger.server";
@@ -11,6 +12,10 @@ export const OAT_LAST_ACCESSED_THROTTLE_MS = 5 * 60 * 1000;
 
 export type OrganizationAccessTokenAuthenticationResult = {
   organizationId: string;
+  /** The token's row id. */
+  tokenId: string;
+  /** `SYSTEM` for tokens the platform mints for itself, such as a build's credentials. */
+  type: OrganizationAccessTokenType;
 };
 
 const AuthorizationHeaderSchema = z.string().regex(/^Bearer .+$/);
@@ -81,6 +86,8 @@ export async function authenticateOrganizationAccessToken(
 
   return {
     organizationId: organizationAccessToken.organizationId,
+    tokenId: organizationAccessToken.id,
+    type: organizationAccessToken.type,
   };
 }
 

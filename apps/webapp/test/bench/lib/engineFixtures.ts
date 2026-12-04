@@ -9,10 +9,10 @@
  * changing a single byte of what those routes read.
  */
 import { CURRENT_DEPLOYMENT_LABEL, generateFriendlyId } from "@trigger.dev/core/v3/isomorphic";
-import type { PrismaClient } from "@trigger.dev/database";
+import type { PrismaClient, WorkloadType } from "@trigger.dev/database";
 import { createHash, randomBytes } from "node:crypto";
 
-const MANAGED_WORKER_SECRET = "test-managed-worker-secret-for-e2e-tests";
+export const MANAGED_WORKER_SECRET = "test-managed-worker-secret-for-e2e-tests";
 
 export type EngineFixtures = {
   organizationId: string;
@@ -41,6 +41,8 @@ export async function seedEngineFixtures(
     workerGroupId?: string;
     masterQueue?: string;
     enableFastPath?: boolean;
+    workloadType?: WorkloadType;
+    templateKey?: string;
   } = {}
 ): Promise<EngineFixtures> {
   const taskCount = options.taskCount ?? 4;
@@ -62,6 +64,7 @@ export async function seedEngineFixtures(
       masterQueue,
       type: "MANAGED",
       enableFastPath: options.enableFastPath ?? false,
+      workloadType: options.workloadType,
       token: { create: { tokenHash } },
     },
   });
@@ -165,6 +168,7 @@ export async function seedEngineFixtures(
       environmentId: environment.id,
       workerId: worker.id,
       type: "MANAGED",
+      templateKey: options.templateKey,
     },
   });
 

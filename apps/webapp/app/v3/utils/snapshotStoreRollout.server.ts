@@ -1,13 +1,16 @@
-import type { PrismaClient } from "@trigger.dev/database";
 import type { SnapshotStoreDial } from "@internal/run-store";
 import { FEATURE_FLAG, FeatureFlagCatalog } from "../featureFlags";
+import type { ReadOrganizationFlags } from "./organizationFlags.server";
 
 export type SnapshotRolloutFlags = { snapshotStoreMode?: SnapshotStoreDial };
 
-/** Use the normal org flag, falling back to the already-polled global default. No org cache. */
+/**
+ * Use the normal org flag, falling back to the already-polled global default. Org overrides come
+ * through `readOrganizationFlags`, whose cache decides how long a flag change takes to apply.
+ */
 export function createSnapshotRolloutResolver(
   readFlags: () => SnapshotRolloutFlags | undefined,
-  prisma: Pick<PrismaClient, "organization">
+  readOrganizationFlags: ReadOrganizationFlags
 ) {
   return {
     async resolveDial(
@@ -17,12 +20,7 @@ export function createSnapshotRolloutResolver(
       // undefined means not loaded; null/{} means loaded with no override. Do not refetch those.
       const overrides =
         organizationFlags === undefined
-          ? (
-              await prisma.organization.findFirst({
-                where: { id: organizationId },
-                select: { featureFlags: true },
-              })
-            )?.featureFlags
+          ? await readOrganizationFlags(organizationId)
           : organizationFlags;
       const value =
         typeof overrides === "object" && overrides !== null && "snapshotStoreMode" in overrides

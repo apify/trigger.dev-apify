@@ -29,7 +29,7 @@ export const myChat = chat.agent({
     shouldCompact: ({ totalTokens }) => (totalTokens ?? 0) > 80_000,
     summarize: async ({ messages }) => {
       const result = await generateText({
-        model: anthropic("claude-haiku-4-5"),
+        model: anthropic("claude-haiku-5-5"),
         messages: [...messages, { role: "user", content: "Summarize this conversation concisely." }],
       });
       return result.text;
@@ -84,7 +84,7 @@ export const myChat = chat.agent({
     shouldCompact: ({ totalTokens }) => (totalTokens ?? 0) > 80_000,
     summarize: async ({ messages }) => {
       return generateText({
-        model: anthropic("claude-haiku-4-5"),
+        model: anthropic("claude-haiku-5-5"),
         messages: [...messages, { role: "user", content: "Summarize." }],
       }).then((r) => r.text);
     },
@@ -98,7 +98,7 @@ export const myChat = chat.agent({
     ],
   },
   run: async ({ messages, signal, streamText }) => {
-    return streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal });
+    return streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal });
   },
 });
 ```
@@ -123,12 +123,20 @@ By default, model messages are replaced with a single summary message. Use `comp
 
 ### Summary + recent context
 
-Keep the last few model messages so the LLM has recent detail alongside the summary:
+Keep the last few model messages so the LLM has recent detail alongside the summary. The kept messages now follow a different history, so strip their reasoning: Claude 5.5 models reject thinking blocks whose earlier conversation changed with a 400 (`Invalid signature in thinking block`).
 
 ```ts
+import type { ModelMessage } from "ai";
+
+function stripReasoning(message: ModelMessage): ModelMessage {
+  if (message.role !== "assistant" || typeof message.content === "string") return message;
+  return { ...message, content: message.content.filter((part) => part.type !== "reasoning") };
+}
+
+// ...
 compactModelMessages: ({ modelMessages, summary }) => [
   { role: "user", content: summary },
-  ...modelMessages.slice(-2), // Keep last exchange for detail
+  ...modelMessages.slice(-2).map(stripReasoning), // Keep last exchange for detail
 ],
 ```
 
@@ -192,7 +200,7 @@ export const myChat = chat.agent({
     });
   },
   run: async ({ messages, signal, streamText }) => {
-    return streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal });
+    return streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal });
   },
 });
 ```
@@ -214,7 +222,7 @@ import { z } from "zod";
 // Reusable summarize fn — also used by the automatic compaction config.
 async function summarize(messages: ModelMessage[]) {
   const result = await generateText({
-    model: anthropic("claude-haiku-4-5"),
+    model: anthropic("claude-haiku-5-5"),
     messages: [...messages, { role: "user", content: "Summarize this conversation concisely." }],
   });
   return result.text;
@@ -237,7 +245,7 @@ export const myChat = chat.agent({
   onAction: async ({ action, uiMessages }) => {
     if (action.type !== "compact") return;
 
-    const summary = await summarize(convertToModelMessages(uiMessages));
+    const summary = await summarize(await convertToModelMessages(uiMessages));
 
     // Replace the full history with a single summary message.
     chat.history.set([
@@ -250,7 +258,7 @@ export const myChat = chat.agent({
   },
 
   run: async ({ messages, signal, streamText }) => {
-    return streamText({ model: anthropic("claude-sonnet-4-5"), messages, abortSignal: signal });
+    return streamText({ model: anthropic("claude-sonnet-5-5"), messages, abortSignal: signal });
   },
 });
 ```
@@ -285,7 +293,7 @@ function ChatView({ chatId }: { chatId: string }) {
 }
 ```
 
-The call returns as soon as the backend accepts the action. Because `onTurnComplete` replaces the `uiMessages` with the summary, `useChat` receives the new state via the normal turn-complete flow — the UI updates automatically.
+The call returns as soon as the backend accepts the action. Because `onAction` replaces the history with the summary via `chat.history.set`, `useChat` receives the new state via the normal turn-complete flow — the UI updates automatically.
 
 ### Indicating compaction in the UI
 
@@ -296,7 +304,7 @@ onAction: async ({ action, uiMessages }) => {
   if (action.type !== "compact") return;
 
   chat.stream.append({ type: "data-compaction", data: { status: "compacting" } });
-  const summary = await summarize(convertToModelMessages(uiMessages));
+  const summary = await summarize(await convertToModelMessages(uiMessages));
   chat.stream.append({ type: "data-compaction", data: { status: "complete" } });
 
   chat.history.set([ /* ... */ ]);
@@ -317,7 +325,10 @@ const session = chat.createSession(payload, {
   compaction: {
     shouldCompact: ({ totalTokens }) => (totalTokens ?? 0) > 80_000,
     summarize: async ({ messages }) =>
-      generateText({ model: anthropic("claude-haiku-4-5"), messages }).then((r) => r.text),
+      generateText({
+        model: anthropic("claude-haiku-5-5"),
+        messages: [...messages, { role: "user", content: "Summarize this conversation concisely." }],
+      }).then((r) => r.text),
     compactUIMessages: ({ uiMessages, summary }) => [
       { id: generateId(), role: "assistant",
         parts: [{ type: "text", text: `[Summary]\n\n${summary}` }] },
@@ -328,7 +339,7 @@ const session = chat.createSession(payload, {
 
 for await (const turn of session) {
   const result = streamText({
-    model: anthropic("claude-sonnet-4-5"),
+    model: anthropic("claude-sonnet-5-5"),
     messages: turn.messages,
     abortSignal: turn.signal,
     stopWhen: stepCountIs(15),
@@ -353,19 +364,35 @@ const conversation = new chat.MessageAccumulator({
   compaction: {
     shouldCompact: ({ totalTokens }) => (totalTokens ?? 0) > 80_000,
     summarize: async ({ messages }) =>
-      generateText({ model: anthropic("claude-haiku-4-5"), messages }).then((r) => r.text),
-    compactUIMessages: ({ summary }) => [
+      generateText({
+        model: anthropic("claude-haiku-5-5"),
+        messages: [...messages, { role: "user", content: "Summarize this conversation concisely." }],
+      }).then((r) => r.text),
+    // Keep the latest user message and reply next to the summary, so a
+    // regenerate right after compaction still has the question to answer
+    compactUIMessages: ({ uiMessages, summary }) => [
       { id: generateId(), role: "assistant",
         parts: [{ type: "text", text: `[Summary]\n\n${summary}` }] },
+      ...uiMessages.slice(-2),
     ],
   },
 });
 
+let currentPayload = payload;
+
 for (let turn = 0; turn < 100; turn++) {
-  const messages = await conversation.addIncoming(payload.messages, payload.trigger, turn);
+  // A regenerate carries no message, and addIncoming replaces the history on
+  // it: pass the history minus the assistant reply being regenerated.
+  const incoming =
+    currentPayload.trigger === "regenerate-message"
+      ? conversation.uiMessages.slice(0, -1)
+      : currentPayload.message
+        ? [currentPayload.message]
+        : [];
+  const messages = await conversation.addIncoming(incoming, currentPayload.trigger, turn);
 
   const result = streamText({
-    model: anthropic("claude-sonnet-4-5"),
+    model: anthropic("claude-sonnet-5-5"),
     messages,
     prepareStep: conversation.prepareStep(), // Inner-loop compaction
     stopWhen: stepCountIs(15),
@@ -374,12 +401,29 @@ for (let turn = 0; turn < 100; turn++) {
   const { message } = await chat.pipeAndCapture(result);
   if (message) await conversation.addResponse(message);
 
-  // Outer-loop compaction
-  const usage = await result.totalUsage;
-  await conversation.compactIfNeeded(usage, { chatId: payload.chatId, turn });
+  // Outer-loop compaction. Pass the last step's usage: it's what the model's
+  // context window held on its final call. `result.usage` is the turn's sum on
+  // AI SDK 7, so read it from `steps`, and pass the turn's sum separately.
+  const lastStepUsage = (await result.steps).at(-1)?.usage;
+  await conversation.compactIfNeeded(lastStepUsage, {
+    chatId: currentPayload.chatId,
+    turn,
+    turnUsage: await result.totalUsage,
+  });
 
   await db.chat.update({ data: { messages: conversation.uiMessages } });
   await chat.writeTurnComplete();
+
+  // Wait for the next message, unless this was the last turn
+  if (turn === 99) break;
+  const next = await chat.messages.waitWithIdleTimeout({
+    idleTimeoutInSeconds: 60,
+    timeout: "1h",
+    spanName: "waiting for next message",
+  });
+  // A closed chat sends a `close` record: exit instead of running a turn
+  if (!next.ok || next.output.trigger === "close") break;
+  currentPayload = next.output;
 }
 ```
 
@@ -388,11 +432,17 @@ for (let turn = 0; turn < 100; turn++) {
 For maximum control, use `chat.compact()` directly inside a custom `prepareStep`:
 
 ```ts
-prepareStep: async ({ messages: stepMessages, steps }) => {
+prepareStep: async ({ messages: stepMessages, steps, responseMessages }) => {
   const result = await chat.compact(stepMessages, steps, {
+    // On AI SDK 7, pass these so the steps after a compaction are rebuilt
+    // with every new tool result. Earlier AI SDK versions don't need them.
+    responseMessages,
     threshold: 80_000,
     summarize: async (msgs) =>
-      generateText({ model: anthropic("claude-haiku-4-5"), messages: msgs }).then((r) => r.text),
+      generateText({
+        model: anthropic("claude-haiku-5-5"),
+        messages: [...msgs, { role: "user", content: "Summarize this conversation concisely." }],
+      }).then((r) => r.text),
   });
   return result.type === "skipped" ? undefined : result;
 },
@@ -404,7 +454,10 @@ Or use the `chat.compactionStep()` factory:
 prepareStep: chat.compactionStep({
   threshold: 80_000,
   summarize: async (msgs) =>
-    generateText({ model: anthropic("claude-haiku-4-5"), messages: msgs }).then((r) => r.text),
+    generateText({
+      model: anthropic("claude-haiku-5-5"),
+      messages: [...msgs, { role: "user", content: "Summarize this conversation concisely." }],
+    }).then((r) => r.text),
 }),
 ```
 

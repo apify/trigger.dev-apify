@@ -10,6 +10,7 @@ import { featuresForUrl } from "~/features.server";
 import { singleton } from "~/utils/singleton";
 import { enqueueAttioUserSync } from "./attio.server";
 import { loopsClient } from "./loops.server";
+import { feedbackProperties } from "~/mcp/sessionTelemetry";
 
 const OrgOnboardingDataSchema = z.object({ companyUrl: z.string().optional() });
 
@@ -266,6 +267,114 @@ class Telemetry {
     },
   };
 
+  webhooks = {
+    /**
+     * Same event the marketing site's beta form sends, so requests from both land in one
+     * PostHog insight broken down by `orgSlug`.
+     */
+    betaRequested: ({
+      user,
+      organization,
+    }: {
+      user: { id: string; email: string };
+      organization: { id: string; slug: string; title: string };
+    }) => {
+      if (this.#posthogClient === undefined) return;
+      if (!IS_MANAGED_CLOUD) return;
+      this.#capture({
+        userId: user.id,
+        event: "webhooks_beta_requested",
+        organizationId: organization.id,
+        eventProperties: {
+          source: "dashboard",
+          email: user.email,
+          orgId: organization.id,
+          orgSlug: organization.slug,
+          orgTitle: organization.title,
+        },
+      });
+    },
+  };
+
+  mcp = {
+    isEnabled: () => IS_MANAGED_CLOUD && this.#posthogClient !== undefined,
+
+    sessionStarted: ({
+      userId,
+      eventProperties,
+      timestamp,
+    }: {
+      userId: string;
+      eventProperties: Record<string, unknown>;
+      timestamp?: Date;
+    }) => {
+      if (!IS_MANAGED_CLOUD) return;
+      this.#capture({ userId, event: "$mcp_initialize", eventProperties, timestamp });
+    },
+
+    toolCalled: ({
+      userId,
+      organizationId,
+      projectId,
+      eventProperties,
+      timestamp,
+    }: {
+      userId: string;
+      organizationId?: string;
+      projectId?: string;
+      eventProperties: Record<string, unknown>;
+      timestamp?: Date;
+    }) => {
+      if (!IS_MANAGED_CLOUD) return;
+      this.#capture({
+        userId,
+        event: "$mcp_tool_call",
+        organizationId,
+        projectId,
+        eventProperties,
+        timestamp,
+      });
+    },
+
+    feedbackSubmitted: ({
+      userId,
+      message,
+      toolName,
+      projectRef,
+      projectId,
+      type,
+    }: {
+      userId: string;
+      message: string;
+      toolName?: string;
+      projectRef?: string;
+      projectId?: string;
+      type?: string;
+    }) => {
+      this.#capture({
+        userId,
+        event: "mcp_feedback_submitted",
+        projectId,
+        eventProperties: feedbackProperties({ message, toolName, projectRef, type }),
+      });
+    },
+
+    missingCapability: ({
+      userId,
+      projectId,
+      event,
+      properties,
+    }: {
+      userId: string;
+      projectId?: string;
+      event: string;
+      properties: Record<string, unknown>;
+    }) => {
+      if (!IS_MANAGED_CLOUD) return;
+      this.#capture({ userId, event, projectId, eventProperties: properties });
+    },
+  };
+
   #capture(event: CaptureEvent) {
     if (this.#posthogClient === undefined) return;
     let groups: Record<string, string> = {};
@@ -325,6 +434,7 @@ class Telemetry {
       event: event.event,
       properties,
       groups,
+      timestamp: event.timestamp,
     };
     this.#posthogClient.capture(eventData);
   }
@@ -340,6 +450,7 @@ type CaptureEvent = {
   eventProperties?: Record<string, any>;
   userProperties?: Record<string, any>;
   userOnceProperties?: Record<string, any>;
+  timestamp?: Date;
 };
 
 export const telemetry = singleton(

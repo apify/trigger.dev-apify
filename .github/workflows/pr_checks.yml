@@ -21,6 +21,8 @@ jobs:
       code: ${{ steps.code_filter.outputs.code }}
       typecheck_self: ${{ steps.filter.outputs.typecheck_self }}
       webapp: ${{ steps.filter.outputs.webapp == 'true' || steps.shared_packages_filter.outputs.shared_packages == 'true' }}
+      test_timings: ${{ steps.filter.outputs.test_timings }}
+      runops_guard: ${{ steps.filter.outputs.runops_guard }}
       migrations: ${{ steps.filter.outputs.migrations }}
       packages: ${{ steps.filter.outputs.packages }}
       internal: ${{ steps.filter.outputs.internal == 'true' || steps.shared_packages_filter.outputs.shared_packages == 'true' }}
@@ -74,6 +76,10 @@ jobs:
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'turbo.json'
+            test_timings:
+              - 'test-timings.json'
+            runops_guard:
+              - 'scripts/**'
             migrations:
               - 'internal-packages/database/prisma/migrations/**'
               - 'internal-packages/run-ops-database/prisma/migrations/**'
@@ -103,7 +109,6 @@ jobs:
               - 'vitest.internal.config.ts'
               - 'vitest.internal-reports.config.mjs'
               - 'internal-test-projects.mts'
-              - 'test-timings.json'
             # The whole webapp app tree, not just its routes, and that is the whole reason this
             # filter exists. Two tests in @internal/observability-map read it: integration.test.ts
             # scans the live route tree, and webappSymbols.test.ts walks all of apps/webapp/app and
@@ -182,7 +187,7 @@ jobs:
 
   runops-guard:
     needs: changes
-    if: needs.changes.outputs.webapp == 'true'
+    if: needs.changes.outputs.webapp == 'true' || needs.changes.outputs.runops_guard == 'true'
     uses: ./.github/workflows/runops-guard.yml
 
   fk-cascade-guard:
@@ -197,7 +202,7 @@ jobs:
 
   webapp:
     needs: changes
-    if: needs.changes.outputs.webapp == 'true'
+    if: needs.changes.outputs.webapp == 'true' || needs.changes.outputs.test_timings == 'true'
     uses: ./.github/workflows/unit-tests-webapp.yml
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -205,7 +210,7 @@ jobs:
 
   e2e-webapp:
     needs: changes
-    if: needs.changes.outputs.webapp == 'true'
+    if: needs.changes.outputs.webapp == 'true' || needs.changes.outputs.test_timings == 'true'
     uses: ./.github/workflows/e2e-webapp.yml
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -213,7 +218,7 @@ jobs:
 
   packages:
     needs: changes
-    if: needs.changes.outputs.packages == 'true'
+    if: needs.changes.outputs.packages == 'true' || needs.changes.outputs.test_timings == 'true'
     uses: ./.github/workflows/unit-tests-packages.yml
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -221,7 +226,7 @@ jobs:
 
   internal:
     needs: changes
-    if: needs.changes.outputs.internal == 'true'
+    if: needs.changes.outputs.internal == 'true' || needs.changes.outputs.test_timings == 'true'
     uses: ./.github/workflows/unit-tests-internal.yml
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}

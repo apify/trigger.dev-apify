@@ -7,36 +7,37 @@ import {
   ClipboardDocumentIcon,
   ClockIcon,
   CloudArrowDownIcon,
-  ExclamationTriangleIcon,
   KeyIcon,
   QueueListIcon,
   SignalIcon,
 } from "@heroicons/react/20/solid";
+import { useParams } from "@remix-run/react";
 import { type LoaderFunctionArgs } from "@remix-run/server-runtime";
-import { formatDurationMilliseconds } from "@trigger.dev/core/v3";
+import {
+  formatDurationMilliseconds,
+  restrictedNetwork,
+  type RunExecutionPolicy,
+} from "@trigger.dev/core/v3";
 import { assertNever } from "assert-never";
-import { type ReactNode, useEffect } from "react";
+import { useEffect } from "react";
 import { typedjson, useTypedFetcher } from "remix-typedjson";
 import { toast } from "sonner";
 import { ExitIcon } from "~/assets/icons/ExitIcon";
-import { QueuesIcon } from "~/assets/icons/QueuesIcon";
+import { useDocsLink } from "~/components/DocsPanel";
 import { AdminDebugRun } from "~/components/admin/debugRun";
 import { CodeBlock } from "~/components/code/CodeBlock";
+import { JsonPropertiesBlock } from "~/components/code/JsonPropertiesBlock";
 import { RunError } from "~/components/runs/v3/RunError";
 import { EnvironmentCombo } from "~/components/environments/EnvironmentLabel";
 import { MachineLabelCombo } from "~/components/MachineLabelCombo";
 import { MachineTooltipInfo } from "~/components/MachineTooltipInfo";
 import { Button, LinkButton } from "~/components/primitives/Buttons";
 import { InvestigateButton } from "~/components/dashboard-agent/InvestigateButton";
-import { WatchButton } from "~/components/dashboard-agent/WatchButton";
-import { isFinalRunStatus } from "~/v3/taskStatus";
-import { runWatchRecommendation } from "~/components/dashboard-agent/watch-recommendations";
 import {
   failedRunPrompt,
   isFailedRunStatus,
   isInProgressRunStatus,
   runningRunPrompt,
-  waitingRunPrompt,
 } from "~/components/dashboard-agent/investigate-prompts";
 import { Callout } from "~/components/primitives/Callout";
 import { CopyableText } from "~/components/primitives/CopyableText";
@@ -44,6 +45,7 @@ import { CopyTextLink } from "~/components/primitives/CopyTextLink";
 import { DateTime, DateTimeAccurate } from "~/components/primitives/DateTime";
 import { Header2, Header3 } from "~/components/primitives/Headers";
 import { Paragraph } from "~/components/primitives/Paragraph";
+import { Badge } from "~/components/primitives/Badge";
 import {
   Popover,
   PopoverContent,
@@ -66,6 +68,7 @@ import { ToastUI } from "~/components/primitives/Toast";
 import { InfoIconTooltip, SimpleTooltip } from "~/components/primitives/Tooltip";
 import { TruncatedCopyableValue } from "~/components/primitives/TruncatedCopyableValue";
 import { RunTimeline, RunTimelineEvent, SpanTimeline } from "~/components/run/RunTimeline";
+import { RunContinuationProperties } from "~/components/sessions/v1/SessionHandover";
 import { AIEmbedSpanDetails, AISpanDetails, AIToolCallSpanDetails } from "~/components/runs/v3/ai";
 import { PacketDisplay } from "~/components/runs/v3/PacketDisplay";
 import { PromptSpanDetails } from "~/components/runs/v3/PromptSpanDetails";
@@ -83,38 +86,38 @@ import {
 import { WaitpointDetailTable } from "~/components/runs/v3/WaitpointDetails";
 import { RuntimeIcon } from "~/components/RuntimeIcon";
 import { SessionStatusCombo } from "~/components/sessions/v1/SessionStatus";
+import { SESSION_RUN_PARAM } from "~/components/sessions/v1/trace/sessionTraceSelection";
+import type { SessionStatus } from "~/services/sessionsRepository/sessionsRepository.server";
 import { WarmStartCombo } from "~/components/WarmStarts";
 import { useEnvironment } from "~/hooks/useEnvironment";
 import { useOrganization } from "~/hooks/useOrganizations";
 import { useProject } from "~/hooks/useProject";
 import { useSearchParams } from "~/hooks/useSearchParam";
-import { useIsMetricResponseFresh } from "~/hooks/useMetricResourceQuery";
 import { useHasAdminAccess } from "~/hooks/useUser";
 import { redirectWithErrorMessage } from "~/models/message.server";
 import {
-  clickhouseTimeToMs,
-  formatWaitMs,
-  QueueMetricChart,
-  QUEUE_METRIC_COLORS,
-  toNumber,
-  useQueueMetric,
-} from "~/components/queues/QueueMetricCards";
-import {
   resolveRunQueueMetrics,
   type RunQueueMetrics,
-  type RunQueueWaiting,
 } from "~/presenters/v3/RunQueueMetricsPresenter.server";
+import { resolvePendingVersion } from "~/presenters/v3/PendingVersionPresenter.server";
 import { type Span, SpanPresenter, type SpanRun } from "~/presenters/v3/SpanPresenter.server";
-import { findProjectBySlug } from "~/models/project.server";
+import { buildRunWaitingView } from "~/presenters/v3/RunWaitingPresenter.server";
+import { isExplainedExpiry, type RunWaitingView } from "~/presenters/v3/runWaiting";
+import { NotStartedCard, NotStartedStatus } from "~/components/runs/v3/NotStarted";
+import { type StartedSession } from "~/presenters/v3/startedSession.server";
+import { findProjectWithOrgFlagsBySlug } from "~/models/project.server";
 import { logger } from "~/services/logger.server";
 import { rbac } from "~/services/rbac.server";
-import { requireUserId } from "~/services/session.server";
+import { hasAdminDisplayAccess, requireUser } from "~/services/session.server";
+import { canUseAlertsList } from "~/v3/canUseAlertsList.server";
 import { cn } from "~/utils/cn";
+import { $replica } from "~/db.server";
+import { VersionLabel } from "~/components/versions/VersionLabel";
+import { findCurrentVersion } from "~/v3/models/workerDeployment.server";
 import { formatCurrencyAccurate } from "~/utils/numberFormatter";
 import {
   docsPath,
   v3BatchPath,
-  v3DeploymentVersionPath,
   concurrencyQueuePath,
   v3RunDownloadLogsPath,
   v3RunIdempotencyKeyResetPath,
@@ -122,7 +125,8 @@ import {
   v3RunRedirectPath,
   v3RunSpanPath,
   v3RunsPath,
-  v3SchedulePath,
+  v3TaskPagePath,
+  v3ScheduledTaskSchedulePath,
   v3WebhookDeliveryPath,
   v3WebhookEndpointPath,
   v3SessionPath,
@@ -135,11 +139,13 @@ import { RealtimeStreamViewer } from "../resources.orgs.$organizationSlug.projec
 import { CompleteWaitpointForm } from "../resources.orgs.$organizationSlug.projects.$projectParam.env.$envParam.waitpoints.$waitpointFriendlyId.complete/route";
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
-  const userId = await requireUserId(request);
+  const user = await requireUser(request);
+  const userId = user.id;
+  const showAdminFields = hasAdminDisplayAccess(user);
   const { projectParam, organizationSlug, envParam, runParam, spanParam } =
     v3SpanParamsSchema.parse(params);
 
-  const project = await findProjectBySlug(organizationSlug, projectParam, userId);
+  const project = await findProjectWithOrgFlagsBySlug(organizationSlug, projectParam, userId);
   if (!project) throw new Response("Project not found", { status: 404 });
 
   const auth = await rbac.authenticateSession(request, {
@@ -162,6 +168,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
       runFriendlyId: runParam,
       userId,
       linkedRunId,
+      showDebug: user.admin || user.isImpersonating,
     });
 
     if (!result) {
@@ -189,12 +196,62 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
         envParam,
         run: result.run,
       });
+      const pendingVersion =
+        result.run.status === "PENDING_VERSION" ||
+        result.run.status === "WAITING_FOR_DEPLOY" ||
+        isExplainedExpiry(result.run.status, result.run.statusReason)
+          ? await resolvePendingVersion({
+              environmentId: result.run.environmentId,
+              taskIdentifier: result.run.taskIdentifier,
+              queueName: result.run.queue.name,
+              statusReason: result.run.statusReason,
+              lockedVersion: result.run.version,
+              externalDeploymentId: result.run.externalDeploymentId,
+            })
+          : null;
+      const waitingView = await buildRunWaitingView({
+        run: {
+          status: result.run.status,
+          createdAt: result.run.createdAt,
+          queuedAt: result.run.queuedAt,
+          delayUntil: result.run.delayUntil,
+          ttl: result.run.ttl,
+          debounce: result.run.debounce,
+          statusReason: result.run.statusReason,
+          expiredAt: result.run.expiredAt,
+          environmentId: result.run.environmentId,
+          taskIdentifier: result.run.taskIdentifier,
+          queueName: result.run.queue.name,
+          lockedVersion: result.run.version,
+        },
+        queueMetrics,
+        pendingVersion,
+        canManageQueues: auth.ok && auth.ability.can("write", { type: "tasks" }),
+      });
+      // Tags the run's version as Current or Not promoted on the Version row.
+      const runEnvironment = result.run.version
+        ? await $replica.runtimeEnvironment.findFirst({
+            where: { id: result.run.environmentId },
+            select: { id: true, type: true },
+          })
+        : null;
+      const currentVersion = runEnvironment
+        ? await findCurrentVersion(runEnvironment, $replica)
+        : undefined;
+      const alertsEnabled = await canUseAlertsList({
+        orgFeatureFlags: (project.organization.featureFlags as Record<string, unknown>) ?? {},
+        userId,
+      });
       return typedjson({
         type: "run" as const,
-        run: result.run,
+        run: showAdminFields
+          ? result.run
+          : { ...result.run, workerCell: undefined, workerLane: undefined },
         queueMetrics,
+        waitingView,
         canWriteRuns,
-        loadedAt: Date.now(),
+        alertsEnabled,
+        currentVersion,
       });
     }
     return typedjson({ type: "span" as const, span: result.span });
@@ -237,12 +294,26 @@ export function SpanView({
   spanOverrides,
   closePanel,
   linkedRunId,
+  refreshKey,
+  tabParam = "tab",
+  hideFocusOnRun = false,
+  statusAccessory,
 }: {
   runParam: string;
   spanId: string | undefined;
   spanOverrides?: SpanOverride;
   closePanel?: () => void;
   linkedRunId?: string;
+  /** Changing it reloads the span. */
+  refreshKey?: number;
+  /** The search param that holds the panel's tab, so a page can keep `tab` for its own tabs. */
+  tabParam?: string;
+  hideFocusOnRun?: boolean;
+  /**
+   * Shown at the end of the status line, e.g. a link to the run page. A panel without a status
+   * line (a log, a not-started run) shows it in the header instead.
+   */
+  statusAccessory?: React.ReactNode;
 }) {
   const organization = useOrganization();
   const project = useProject();
@@ -256,7 +327,16 @@ export function SpanView({
       environment.slug
     }/runs/${runParam}/spans/${spanId}${linkedRunId ? `?linkedRunId=${linkedRunId}` : ""}`;
     load(url);
-  }, [organization.slug, project.slug, environment.slug, runParam, spanId, linkedRunId, load]);
+  }, [
+    organization.slug,
+    project.slug,
+    environment.slug,
+    runParam,
+    spanId,
+    linkedRunId,
+    load,
+    refreshKey,
+  ]);
 
   if (spanId === undefined) {
     return null;
@@ -289,11 +369,16 @@ export function SpanView({
         <RunBody
           run={fetcher.data.run}
           queueMetrics={fetcher.data.queueMetrics}
-          loadedAt={fetcher.data.loadedAt}
+          waitingView={fetcher.data.waitingView}
           canWriteRuns={fetcher.data.canWriteRuns}
+          alertsEnabled={fetcher.data.alertsEnabled}
+          currentVersion={fetcher.data.currentVersion}
           runParam={runParam}
           spanId={spanId}
           closePanel={closePanel}
+          tabParam={tabParam}
+          hideFocusOnRun={hideFocusOnRun}
+          statusAccessory={statusAccessory}
         />
       );
     }
@@ -304,6 +389,8 @@ export function SpanView({
           spanOverrides={spanOverrides}
           runParam={runParam}
           closePanel={closePanel}
+          tabParam={tabParam}
+          statusAccessory={statusAccessory}
         />
       );
     }
@@ -315,17 +402,21 @@ function SpanBody({
   spanOverrides,
   runParam,
   closePanel,
+  tabParam,
+  statusAccessory,
 }: {
   span: Span;
   spanOverrides?: SpanOverride;
   runParam?: string;
   closePanel?: () => void;
+  tabParam: string;
+  statusAccessory?: React.ReactNode;
 }) {
   const _organization = useOrganization();
   const _project = useProject();
   const _environment = useEnvironment();
   const { value, replace: _replace } = useSearchParams();
-  let tab = value("tab");
+  let tab = value(tabParam);
 
   if (tab === "context") {
     tab = "overview";
@@ -359,28 +450,48 @@ function SpanBody({
               <SpanTitle {...span} size="large" hideAccessory overrideDimmed />
             </Header2>
           </div>
-          {runParam && closePanel && (
-            <Button
-              onClick={closePanel}
-              variant="minimal/small"
-              TrailingIcon={ExitIcon}
-              shortcut={{ key: "esc" }}
-              shortcutPosition="before-trailing-icon"
-              className="pl-1"
-            />
+          {panelHeaderActions(
+            spanHasStatusLine(span) ? undefined : statusAccessory,
+            runParam && closePanel && (
+              <Button
+                onClick={closePanel}
+                variant="minimal/small"
+                TrailingIcon={ExitIcon}
+                shortcut={{ key: "esc" }}
+                shortcutPosition="before-trailing-icon"
+                className="pl-1"
+              />
+            )
           )}
         </div>
       </div>
       {isAiInspector ? (
-        <SpanEntity span={span} />
+        <SpanEntity span={span} statusAccessory={statusAccessory} />
       ) : (
         <div className="scrollbar-gutter-stable overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-surface-control">
-          <SpanEntity span={span} />
+          <SpanEntity span={span} statusAccessory={statusAccessory} />
         </div>
       )}
     </div>
   );
 }
+/** A normal traced span shows its status first; logs and entity spans don't. */
+function spanHasStatusLine(span: Span) {
+  return !span.entity && span.level === "TRACE";
+}
+
+/** The header's right side: an optional accessory, then the close button. */
+function panelHeaderActions(accessory: React.ReactNode, closeButton: React.ReactNode) {
+  if (!accessory) return closeButton;
+
+  return (
+    <div className="flex items-center gap-1">
+      {accessory}
+      {closeButton}
+    </div>
+  );
+}
+
 function applySpanOverrides(span: Span, spanOverrides?: SpanOverride): Span {
   if (!spanOverrides) {
     return span;
@@ -416,27 +527,39 @@ function applySpanOverrides(span: Span, spanOverrides?: SpanOverride): Span {
 function RunBody({
   run,
   queueMetrics,
-  loadedAt,
+  waitingView,
   canWriteRuns,
+  alertsEnabled,
+  currentVersion,
   runParam,
   spanId,
   closePanel,
+  tabParam,
+  hideFocusOnRun,
+  statusAccessory,
 }: {
   run: SpanRun;
   queueMetrics: RunQueueMetrics | null;
-  loadedAt: number;
+  waitingView: RunWaitingView | null;
   canWriteRuns: boolean;
+  alertsEnabled: boolean;
+  currentVersion: string | undefined;
   runParam: string;
   spanId: string;
   closePanel?: () => void;
+  tabParam: string;
+  hideFocusOnRun: boolean;
+  statusAccessory?: React.ReactNode;
 }) {
   const organization = useOrganization();
   const project = useProject();
   const environment = useEnvironment();
   const isAdmin = useHasAdminAccess();
   const { value, replace } = useSearchParams();
-  const tab = value("tab");
+  const tab = value(tabParam);
   const resetFetcher = useTypedFetcher<typeof resetIdempotencyKeyAction>();
+  const handedOverTo = run.session?.handedOverTo;
+  const continuedFrom = run.session?.continuedFrom;
 
   const queuePath = queueMetrics?.queueFriendlyId
     ? concurrencyQueuePath(organization, project, environment, {
@@ -456,9 +579,11 @@ function RunBody({
                   ? "scheduled"
                   : run.isWebhook
                     ? "webhook"
-                    : run.isCached
-                      ? "task-cached"
-                      : "task"
+                    : run.isBufferedTask
+                      ? "buffered"
+                      : run.isCached
+                        ? "task-cached"
+                        : "task"
             }
             spanName={run.taskIdentifier}
             className="size-5 min-h-5 min-w-5"
@@ -484,16 +609,21 @@ function RunBody({
               {run.isCached ? " (cached)" : null}
             </span>
           </Header2>
+          {run.executionPolicy && <Badge variant="extra-small">Sandbox</Badge>}
         </div>
-        {runParam && closePanel && (
-          <Button
-            onClick={closePanel}
-            variant="minimal/small"
-            TrailingIcon={ExitIcon}
-            shortcut={{ key: "esc" }}
-            shortcutPosition="before-trailing-icon"
-            className="pl-1"
-          />
+        {panelHeaderActions(
+          // The status line is on Overview only; elsewhere (and for a not-started run) it's here.
+          waitingView || (tab && tab !== "overview") ? statusAccessory : undefined,
+          runParam && closePanel && (
+            <Button
+              onClick={closePanel}
+              variant="minimal/small"
+              TrailingIcon={ExitIcon}
+              shortcut={{ key: "esc" }}
+              shortcutPosition="before-trailing-icon"
+              className="pl-1"
+            />
+          )
         )}
       </div>
       <div className="h-fit overflow-x-auto px-3 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-surface-control">
@@ -502,7 +632,7 @@ function RunBody({
             isActive={!tab || tab === "overview"}
             layoutId="span-run"
             onClick={() => {
-              replace({ tab: "overview" });
+              replace({ [tabParam]: "overview" });
             }}
             shortcut={{ key: "o" }}
           >
@@ -512,7 +642,7 @@ function RunBody({
             isActive={tab === "detail"}
             layoutId="span-run"
             onClick={() => {
-              replace({ tab: "detail" });
+              replace({ [tabParam]: "detail" });
             }}
             shortcut={{ key: "d" }}
           >
@@ -522,7 +652,7 @@ function RunBody({
             isActive={tab === "context"}
             layoutId="span-run"
             onClick={() => {
-              replace({ tab: "context" });
+              replace({ [tabParam]: "context" });
             }}
             shortcut={{ key: "x" }}
           >
@@ -533,7 +663,7 @@ function RunBody({
             isActive={tab === "metadata"}
             layoutId="span-run"
             onClick={() => {
-              replace({ tab: "metadata" });
+              replace({ [tabParam]: "metadata" });
             }}
             shortcut={{ key: "m" }}
           >
@@ -549,11 +679,15 @@ function RunBody({
                 <Property.Item>
                   <Property.Label>Status</Property.Label>
                   <Property.Value>
-                    <SimpleTooltip
-                      button={<TaskRunStatusCombo status={run.status} />}
-                      content={descriptionForTaskRunStatus(run.status)}
-                      disableHoverableContent
-                    />
+                    {waitingView && waitingView.notStarted.cause !== "externalExpired" ? (
+                      <NotStartedStatus notStarted={waitingView.notStarted} />
+                    ) : (
+                      <SimpleTooltip
+                        button={<TaskRunStatusCombo status={run.status} />}
+                        content={descriptionForTaskRunStatus(run.status)}
+                        disableHoverableContent
+                      />
+                    )}
                   </Property.Value>
                 </Property.Item>
                 <Property.Item>
@@ -562,8 +696,19 @@ function RunBody({
                     <SimpleTooltip
                       button={
                         <TextLink
-                          to={v3RunsPath(organization, project, environment, {
-                            tasks: [run.taskIdentifier],
+                          to={v3TaskPagePath(organization, project, environment, {
+                            slug: run.taskIdentifier,
+                            // A wrong guess (an old run with no task kind) redirects to the
+                            // task's own page.
+                            triggerSource: run.isAgentRun
+                              ? "AGENT"
+                              : run.isScheduled
+                                ? "SCHEDULED"
+                                : run.isWebhook
+                                  ? "WEBHOOK"
+                                  : run.isBufferedTask
+                                    ? "BUFFERED"
+                                    : "STANDARD",
                           })}
                         >
                           <CopyableText
@@ -573,7 +718,7 @@ function RunBody({
                           />
                         </TextLink>
                       }
-                      content={`View runs filtered by ${run.taskIdentifier}`}
+                      content={`Open the ${run.taskIdentifier} task`}
                       disableHoverableContent
                     />
                   </Property.Value>
@@ -701,6 +846,10 @@ function RunBody({
                     </>
                   )
                 ) : null}
+                <RunContinuationProperties
+                  handedOverTo={handedOverTo}
+                  continuedFrom={continuedFrom}
+                />
                 {run.batch && (
                   <Property.Item>
                     <Property.Label>Batch</Property.Label>
@@ -722,30 +871,7 @@ function RunBody({
                   </Property.Item>
                 )}
                 {run.session && (
-                  <Property.Item>
-                    <Property.Label>Session</Property.Label>
-                    <Property.Value>
-                      <SimpleTooltip
-                        button={
-                          <TextLink
-                            to={v3SessionPath(organization, project, environment, {
-                              friendlyId: run.session.friendlyId,
-                            })}
-                            className="group flex flex-wrap items-center gap-x-2 gap-y-0"
-                          >
-                            <CopyableText
-                              value={run.session.externalId ?? run.session.friendlyId}
-                              copyValue={run.session.externalId ?? run.session.friendlyId}
-                              asChild
-                            />
-                            <SessionStatusCombo status={run.session.status} />
-                          </TextLink>
-                        }
-                        content={`Jump to session (${run.session.reason})`}
-                        disableHoverableContent
-                      />
-                    </Property.Value>
-                  </Property.Item>
+                  <RunSessionProperty session={run.session} runFriendlyId={run.friendlyId} />
                 )}
                 <Property.Item>
                   <Property.Label>
@@ -882,31 +1008,12 @@ function RunBody({
                   <Property.Label>Version</Property.Label>
                   <Property.Value>
                     {run.version ? (
-                      environment.type === "DEVELOPMENT" ? (
-                        <CopyableText value={run.version} copyValue={run.version} asChild />
-                      ) : (
-                        <SimpleTooltip
-                          button={
-                            <TextLink
-                              to={v3DeploymentVersionPath(
-                                organization,
-                                project,
-                                environment,
-                                run.version
-                              )}
-                              className="group flex flex-wrap items-center gap-x-1 gap-y-0"
-                            >
-                              <CopyableText value={run.version} copyValue={run.version} asChild />
-                            </TextLink>
-                          }
-                          content={"Jump to deployment"}
-                        />
-                      )
+                      <VersionLabel version={run.version} currentVersion={currentVersion} />
                     ) : (
                       <span className="flex items-center gap-1">
                         <span>Never started</span>
                         <InfoIconTooltip
-                          content={"Runs get locked to the latest version when they start."}
+                          content={"Runs get locked to the current version when they start."}
                           contentClassName="normal-case tracking-normal"
                         />
                       </span>
@@ -928,13 +1035,19 @@ function RunBody({
                       <span className="flex items-center gap-1">
                         <span>Never started</span>
                         <InfoIconTooltip
-                          content={"Runs get locked to the latest version when they start."}
+                          content={"Runs get locked to the current version when they start."}
                           contentClassName="normal-case tracking-normal"
                         />
                       </span>
                     )}
                   </Property.Value>
                 </Property.Item>
+                {run.executionPolicy && (
+                  <ExecutionPolicyProperties
+                    policy={run.executionPolicy}
+                    isDevelopment={environment.type === "DEVELOPMENT"}
+                  />
+                )}
                 <Property.Item>
                   <Property.Label>Runtime</Property.Label>
                   <Property.Value>
@@ -996,7 +1109,13 @@ function RunBody({
                         <SimpleTooltip
                           button={
                             <TextLink
-                              to={v3SchedulePath(organization, project, environment, run.schedule)}
+                              to={v3ScheduledTaskSchedulePath(
+                                organization,
+                                project,
+                                environment,
+                                run.taskIdentifier,
+                                run.schedule
+                              )}
                             >
                               {run.schedule.description}
                             </TextLink>
@@ -1040,6 +1159,22 @@ function RunBody({
                       >
                         {run.webhook.deliveryFriendlyId}
                       </TextLink>
+                    </Property.Value>
+                  </Property.Item>
+                )}
+                {run.buffer && (
+                  <Property.Item>
+                    <Property.Label>Buffered</Property.Label>
+                    <Property.Value>
+                      <BufferedWindowSummary buffer={run.buffer} />
+                    </Property.Value>
+                  </Property.Item>
+                )}
+                {run.buffer?.bufferKey && (
+                  <Property.Item>
+                    <Property.Label>Buffer key</Property.Label>
+                    <Property.Value>
+                      <CopyableText value={run.buffer.bufferKey} className="font-mono" />
                     </Property.Value>
                   </Property.Item>
                 )}
@@ -1173,12 +1308,20 @@ function RunBody({
                       Admin only
                     </Paragraph>
                     <Property.Item>
-                      <Property.Label>Buffered</Property.Label>
+                      <Property.Label>Held by mollifier</Property.Label>
                       <Property.Value>{run.isBuffered ? "Yes" : "No"}</Property.Value>
                     </Property.Item>
                     <Property.Item>
                       <Property.Label>Worker queue</Property.Label>
                       <Property.Value>{run.workerQueue}</Property.Value>
+                    </Property.Item>
+                    <Property.Item>
+                      <Property.Label>Worker cell</Property.Label>
+                      <Property.Value>{run.workerCell ?? "–"}</Property.Value>
+                    </Property.Item>
+                    <Property.Item>
+                      <Property.Label>Worker lane</Property.Label>
+                      <Property.Value>{run.workerLane ?? "–"}</Property.Value>
                     </Property.Item>
                     <Property.Item>
                       <Property.Label>Trace ID</Property.Label>
@@ -1212,39 +1355,28 @@ function RunBody({
             </div>
           ) : (
             <div className="flex flex-col gap-4 pt-3">
-              {/* The waiting-queue block carries its own Status tile, so drop the duplicate
-                  status combo here; other runs still get it. */}
-              {queueMetrics?.waiting ? null : (
-                <div className="border-b border-grid-bright pb-3">
+              {/* A run that hasn't started shows why in place of its status. */}
+              {waitingView ? (
+                <NotStartedCard initial={waitingView} runFriendlyId={run.friendlyId} />
+              ) : (
+                <div
+                  className={cn(
+                    "border-b border-grid-bright pb-3",
+                    statusAccessory && "flex items-center justify-between gap-2"
+                  )}
+                >
                   <SimpleTooltip
                     button={<TaskRunStatusCombo status={run.status} className="text-sm" />}
                     content={descriptionForTaskRunStatus(run.status)}
                   />
+                  {statusAccessory}
                 </div>
-              )}
-              {queueMetrics?.waiting ? (
-                <WaitingInQueueBlock
-                  queueName={queueMetrics.queueName}
-                  queuePath={queuePath}
-                  paused={queueMetrics.paused}
-                  waiting={queueMetrics.waiting}
-                  status={run.status}
-                  createdAt={run.createdAt}
-                  loadedAt={loadedAt}
-                  runFriendlyId={run.friendlyId}
-                />
-              ) : null}
-              {/* The universal `Watch…` entry (§2.1), pre-filled with this run's
-                  recommendation: tell me when it finishes. Only while the run can
-                  still change — a finished run has nothing left to wait for. */}
-              {isFinalRunStatus(run.status) ? null : (
-                <WatchButton spec={runWatchRecommendation(run.friendlyId)} className="self-start" />
               )}
               <RunTimeline run={run} />
 
               {/* Offer Investigate for runs that are actively in progress. Failed runs get
-                  their own prompt below, and waiting/queued runs already have one in
-                  WaitingInQueueBlock. */}
+                  their own prompt below, and runs that haven't started have one with their
+                  status. */}
               {isInProgressRunStatus(run.status) ? (
                 <InvestigateButton
                   prompt={runningRunPrompt(run.friendlyId)}
@@ -1254,7 +1386,7 @@ function RunBody({
 
               {run.error && (
                 <div className="flex flex-col gap-2">
-                  <RunError error={run.error} />
+                  <RunError error={run.error} status={run.status} />
                   {isFailedRunStatus(run.status) ? (
                     <InvestigateButton
                       prompt={failedRunPrompt(run.friendlyId)}
@@ -1277,7 +1409,7 @@ function RunBody({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-grid-dimmed px-2 py-2">
         <div className="flex items-center gap-4">
-          {run.friendlyId !== runParam && (
+          {run.friendlyId !== runParam && !hideFocusOnRun && (
             <LinkButton
               to={v3RunSpanPath(
                 organization,
@@ -1319,52 +1451,53 @@ function RunBody({
   );
 }
 
-// Trust a ClickHouse gauge only while its newest bucket is recent (10s bucket + pipeline lag);
-// once it ages out, fall back to the loader's live Redis value instead of a stale count.
-const LIVE_GAUGE_FRESH_MS = 90_000;
+const EXTERNAL_DEPLOYMENT_ID_DISPLAY_LENGTH = 24;
 
-const WAITING_STATUS_LABELS: Partial<Record<SpanRun["status"], string>> = {
-  PENDING: "Queued",
-  DELAYED: "Delayed",
-  PENDING_VERSION: "Pending version",
-};
-
-// A mini version of the queue page's stat block: same chrome, title font and alignment, smaller value.
-function MiniStat({
-  title,
-  value,
-  valueClassName,
-  suffix,
-  accessory,
+function ExecutionPolicyProperties({
+  policy,
+  isDevelopment,
 }: {
-  title: ReactNode;
-  value: ReactNode;
-  valueClassName?: string;
-  suffix?: ReactNode;
-  accessory?: ReactNode;
+  policy: RunExecutionPolicy;
+  isDevelopment: boolean;
 }) {
   return (
-    <div className="flex min-h-[5.5rem] flex-col justify-between gap-3 rounded-sm border border-grid-dimmed bg-background-bright p-3">
-      <div className="flex items-center justify-between gap-1">
-        <Header3 className="leading-6">{title}</Header3>
-        {accessory ? <div className="-my-1 shrink-0">{accessory}</div> : null}
-      </div>
-      <div className="flex flex-wrap items-baseline gap-1">
-        <span
-          className={cn(
-            "text-2xl font-normal leading-none tabular-nums text-text-bright",
-            valueClassName
-          )}
-        >
-          {value}
-        </span>
-        {suffix ? <span className="text-xs tabular-nums text-text-dimmed">{suffix}</span> : null}
-      </div>
-    </div>
+    <>
+      <Property.Item>
+        <Property.Label>Sandbox</Property.Label>
+        <Property.Value>
+          {isDevelopment
+            ? "Not enforced in development: runs locally with your dev environment's credentials"
+            : `Runs on a microVM${policy.rootKey ? "" : " without the environment secret key"}`}
+        </Property.Value>
+      </Property.Item>
+      <Property.Item>
+        <Property.Label>Run token scopes</Property.Label>
+        <Property.Value className="font-mono text-xs">{policy.scopes.join(", ")}</Property.Value>
+      </Property.Item>
+      <Property.Item>
+        <Property.Label>Environment variables</Property.Label>
+        <Property.Value>
+          {policy.envVars === "all"
+            ? "All"
+            : policy.envVars.length === 0
+              ? "None"
+              : policy.envVars.join(", ")}
+        </Property.Value>
+      </Property.Item>
+      <Property.Item>
+        <Property.Label>Network</Property.Label>
+        <Property.Value>{networkDescription(policy)}</Property.Value>
+      </Property.Item>
+    </>
   );
 }
 
-const EXTERNAL_DEPLOYMENT_ID_DISPLAY_LENGTH = 24;
+function networkDescription(policy: RunExecutionPolicy): string {
+  const network = restrictedNetwork(policy);
+  if (!network) return "Unrestricted";
+  const allowed = network.allow.length ? `, plus HTTPS to ${network.allow.join(", ")}` : "";
+  return `Restricted: Trigger.dev and Secret Proxy domains only${allowed}`;
+}
 
 function ExternalDeploymentIdValue({
   externalDeploymentId,
@@ -1385,160 +1518,6 @@ function ExternalDeploymentIdValue({
   );
 }
 
-// A compact "mini queue" for a waiting run: the queue page's stat blocks + charts, scaled down.
-function WaitingInQueueBlock({
-  queueName,
-  queuePath,
-  paused,
-  waiting,
-  status,
-  createdAt,
-  loadedAt,
-  runFriendlyId,
-}: {
-  queueName: string;
-  queuePath: string | undefined;
-  paused: boolean;
-  waiting: RunQueueWaiting;
-  status: SpanRun["status"];
-  createdAt: Date;
-  loadedAt: number;
-  runFriendlyId: string;
-}) {
-  // Latest gauges from ClickHouse (as on the queue page), polled so the blocks keep ticking. Trust
-  // the newest bucket only while fresh; otherwise fall back to the loader's live values.
-  const {
-    rows: liveRows,
-    responseReceivedAt,
-    lastSuccessfulResponseAt,
-  } = useQueueMetric(
-    `SELECT timeBucket() AS t, max(max_running) AS running, max(max_queued) AS queued, max(max_limit) AS q_limit\nFROM concurrency_metrics\nGROUP BY t\nORDER BY t`,
-    {
-      ids: waiting.ids,
-      timeRange: { period: "15m", from: null, to: null },
-      defaultPeriod: "15m",
-      queueName,
-      refreshIntervalMs: 15_000,
-    }
-  );
-  const latest = liveRows.length > 0 ? liveRows[liveRows.length - 1] : undefined;
-  const latestBucketMs = latest ? clickhouseTimeToMs(latest.t) : NaN;
-  const now = Math.max(loadedAt, lastSuccessfulResponseAt ?? loadedAt);
-  const liveFresh = useIsMetricResponseFresh(
-    responseReceivedAt,
-    latestBucketMs,
-    LIVE_GAUGE_FRESH_MS
-  );
-  const fresh = latest && liveFresh ? latest : undefined;
-
-  const key = waiting.concurrencyKey;
-  const running = fresh ? toNumber(fresh.running) : waiting.running;
-  const limit = waiting.concurrencyLimit ?? (fresh ? toNumber(fresh.q_limit) || null : null);
-
-  // The concurrency limit applies per key on keyed queues, so the tile has to compare like with
-  // like: the key's own running count against the per-key limit. `running` above is queue-wide,
-  // which would render "8 / 2 · 100%" while this run's key sits at 1 of 2. PENDING renders as
-  // "Queued".
-  const runningAgainstLimit = key ? key.running : running;
-  const atLimit = limit !== null && runningAgainstLimit >= limit;
-  const showAtLimit = status === "PENDING" && atLimit && !paused;
-  const pct =
-    limit && limit > 0 ? Math.min(100, Math.round((runningAgainstLimit / limit) * 100)) : null;
-  const waitedMs = Math.max(0, now - new Date(createdAt).getTime());
-
-  // Why the run is held, surfaced as a warning icon on the Status tile (queue-page style) rather
-  // than a separate sentence.
-  const warningMessage = paused
-    ? "Queue is paused. Runs will not start until it is resumed."
-    : showAtLimit
-      ? "At the concurrency limit. This run starts when a running one finishes."
-      : null;
-
-  return (
-    <div className="@container flex flex-col gap-3 border-b border-grid-bright pb-4">
-      {/* Responsive to the side panel width (container query, not viewport): 3-up while there's
-          room, stacking to a single column only once the panel gets narrow. */}
-      <div className="grid grid-cols-1 gap-2 @[22rem]:grid-cols-3">
-        <MiniStat
-          title={
-            <span className="flex items-center gap-1.5">
-              Status
-              {warningMessage ? (
-                <SimpleTooltip
-                  button={<ExclamationTriangleIcon className="size-4 text-warning" />}
-                  content={warningMessage}
-                />
-              ) : null}
-            </span>
-          }
-          value={WAITING_STATUS_LABELS[status] ?? "Waiting"}
-          valueClassName="tracking-tight"
-        />
-        <MiniStat
-          title="Concurrency"
-          value={runningAgainstLimit.toLocaleString()}
-          valueClassName={cn(atLimit && "text-warning")}
-          suffix={
-            limit !== null
-              ? `/ ${limit.toLocaleString()}${pct !== null ? ` · ${pct}%` : ""}`
-              : "of ∞"
-          }
-        />
-        <MiniStat
-          title="Waiting for"
-          value={formatDurationMilliseconds(waitedMs, { style: "short", maxDecimalPoints: 0 })}
-        />
-      </div>
-
-      <div className="rounded-sm border border-grid-dimmed bg-background-bright p-3">
-        <div className="mb-2 flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5">
-            <Header3 className="leading-6">Scheduling delay</Header3>
-            <InfoIconTooltip
-              content="Wait from eligible to dequeued (p50/p95)."
-              contentClassName="max-w-xs"
-            />
-          </div>
-          {queuePath ? (
-            <LinkButton
-              variant="secondary/small-icon"
-              LeadingIcon={QueuesIcon}
-              leadingIconClassName="text-queues"
-              to={queuePath}
-              tooltip="View queue"
-            />
-          ) : null}
-        </div>
-        <div className="h-40">
-          <QueueMetricChart
-            query={`SELECT timeBucket() AS t,\n  round(quantilesMerge(0.5, 0.9, 0.95, 0.99)(wait_quantiles)[1]) AS p50,\n  round(quantilesMerge(0.5, 0.9, 0.95, 0.99)(wait_quantiles)[3]) AS p95\nFROM concurrency_metrics\nGROUP BY t\nORDER BY t`}
-            series={[
-              { key: "p50", label: "p50", color: QUEUE_METRIC_COLORS.p50 },
-              { key: "p95", label: "p95", color: QUEUE_METRIC_COLORS.p95 },
-            ]}
-            ids={waiting.ids}
-            timeRange={{ period: "30m", from: null, to: null }}
-            defaultPeriod="30m"
-            queueName={queueName}
-            valueFormat={formatWaitMs}
-            fillGaps
-          />
-        </div>
-      </div>
-
-      {/* This block only exists while the run is still waiting, so the ask is always apt: hand the
-          stuck run to the agent. Hidden when the agent isn't available. */}
-      <InvestigateButton
-        prompt={waitingRunPrompt(runFriendlyId, queueName)}
-        className="self-start"
-      />
-    </div>
-  );
-}
-
-// Trace export menu items: copy the trace as Markdown (for pasting into an AI
-// assistant) plus a download per format. The export route streams `?format=`
-// server-side.
 function TraceExportMenuItems({ runParam }: { runParam: string }) {
   const downloadPath = v3RunDownloadLogsPath({ friendlyId: runParam });
 
@@ -1602,7 +1581,99 @@ function TraceExportMenuItems({ runParam }: { runParam: string }) {
   );
 }
 
-function SpanEntity({ span }: { span: Span }) {
+function RunSessionProperty({
+  session,
+  runFriendlyId,
+}: {
+  session: { friendlyId: string; externalId: string | null; status: SessionStatus; reason: string };
+  runFriendlyId: string;
+}) {
+  const organization = useOrganization();
+  const project = useProject();
+  const environment = useEnvironment();
+  // On this session's own page a link would only reload it and drop the selection.
+  const { sessionParam } = useParams();
+  const onSessionPage = sessionParam === session.friendlyId || sessionParam === session.externalId;
+
+  const id = (
+    <CopyableText
+      value={session.externalId ?? session.friendlyId}
+      copyValue={session.externalId ?? session.friendlyId}
+      asChild
+    />
+  );
+  const status = <SessionStatusCombo status={session.status} />;
+
+  return (
+    <Property.Item>
+      <Property.Label>Session</Property.Label>
+      <Property.Value>
+        {onSessionPage ? (
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0">
+            {id}
+            {status}
+          </span>
+        ) : (
+          <SimpleTooltip
+            button={
+              <TextLink
+                to={`${v3SessionPath(organization, project, environment, session)}?${SESSION_RUN_PARAM}=${runFriendlyId}`}
+                className="group flex flex-wrap items-center gap-x-2 gap-y-0"
+              >
+                {id}
+                {status}
+              </TextLink>
+            }
+            content={`Jump to session (${session.reason})`}
+            disableHoverableContent
+          />
+        )}
+      </Property.Value>
+    </Property.Item>
+  );
+}
+
+function StartedSessionProperty({ session }: { session: StartedSession }) {
+  const organization = useOrganization();
+  const project = useProject();
+  const environment = useEnvironment();
+
+  const id = <CopyableText value={session.externalId} copyValue={session.externalId} asChild />;
+  const status = <SessionStatusCombo status={session.status} />;
+
+  return (
+    <Property.Item>
+      <Property.Label>Started session</Property.Label>
+      <Property.Value>
+        {session.isCurrent ? (
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0">
+            {id}
+            {status}
+          </span>
+        ) : (
+          <SimpleTooltip
+            button={
+              <TextLink
+                to={v3SessionPath(organization, project, environment, {
+                  friendlyId: session.friendlyId,
+                })}
+                className="group flex flex-wrap items-center gap-x-2 gap-y-0"
+              >
+                {id}
+                {status}
+              </TextLink>
+            }
+            content="Jump to session"
+            disableHoverableContent
+          />
+        )}
+      </Property.Value>
+    </Property.Item>
+  );
+}
+
+function SpanEntity({ span, statusAccessory }: { span: Span; statusAccessory?: React.ReactNode }) {
+  const docsLink = useDocsLink();
   const isAdmin = useHasAdminAccess();
 
   const organization = useOrganization();
@@ -1615,7 +1686,12 @@ function SpanEntity({ span }: { span: Span }) {
       <div className="flex flex-col gap-4 p-3">
         {span.level === "TRACE" ? (
           <>
-            <div className="border-b border-grid-bright pb-3">
+            <div
+              className={cn(
+                "border-b border-grid-bright pb-3",
+                statusAccessory && "flex items-center justify-between gap-2"
+              )}
+            >
               <TaskRunAttemptStatusCombo
                 status={
                   span.isCancelled
@@ -1628,6 +1704,7 @@ function SpanEntity({ span }: { span: Span }) {
                 }
                 className="text-sm"
               />
+              {statusAccessory}
             </div>
             <SpanTimeline
               startTime={new Date(span.startTime)}
@@ -1647,6 +1724,7 @@ function SpanEntity({ span }: { span: Span }) {
           </div>
         )}
         <Property.Table>
+          {span.startedSession && <StartedSessionProperty session={span.startedSession} />}
           <Property.Item>
             <Property.Label className="flex items-center justify-between">
               <span>Message</span>
@@ -1659,15 +1737,7 @@ function SpanEntity({ span }: { span: Span }) {
         </Property.Table>
         {span.events.length > 0 && <SpanEvents spanEvents={span.events} />}
         {span.properties !== undefined ? (
-          <CodeBlock
-            rowTitle="Properties"
-            code={span.properties}
-            maxLines={20}
-            showLineNumbers={false}
-            showCopyButton
-            showTextWrapping
-            showOpenInModal
-          />
+          <JsonPropertiesBlock rowTitle="Properties" code={span.properties} />
         ) : null}
         {span.resourceProperties !== undefined ? (
           <CodeBlock
@@ -1760,15 +1830,7 @@ function SpanEntity({ span }: { span: Span }) {
           ) : null}
           {span.events.length > 0 && <SpanEvents spanEvents={span.events} />}
           {span.properties !== undefined ? (
-            <CodeBlock
-              rowTitle="Properties"
-              code={span.properties}
-              maxLines={20}
-              showLineNumbers={false}
-              showCopyButton
-              showTextWrapping
-              showOpenInModal
-            />
+            <JsonPropertiesBlock rowTitle="Properties" code={span.properties} />
           ) : null}
         </div>
       );
@@ -1781,7 +1843,7 @@ function SpanEntity({ span }: { span: Span }) {
               <Header2>Waitpoint</Header2>
               <Paragraph variant="small">
                 A waitpoint pauses your code from continuing until the conditions are met.{" "}
-                <TextLink to={docsPath("wait")}>View docs</TextLink>.
+                <TextLink {...docsLink("wait")}>View docs</TextLink>.
               </Paragraph>
             </div>
             <WaitpointDetailTable waitpoint={span.entity.object} linkToList />
@@ -1870,4 +1932,92 @@ function SpanEntity({ span }: { span: Span }) {
       assertNever(span.entity);
     }
   }
+}
+
+const BUFFER_CLOSE_REASON: Record<string, string> = {
+  count: "closed by count",
+  time: "closed by time",
+  size: "closed by size",
+};
+
+type BufferedWindow = {
+  itemCount: number;
+  closeReason: string;
+  firstItemAt: Date | string;
+  closedAt: Date | string;
+  maxItems?: number;
+  maxDelayMs?: number;
+};
+
+/** "100 items, closed by count 1.2s after the first", with how full each limit got. */
+function BufferedWindowSummary({ buffer }: { buffer: BufferedWindow }) {
+  const openMs = Math.max(
+    0,
+    new Date(buffer.closedAt).getTime() - new Date(buffer.firstItemAt).getTime()
+  );
+  const items = `${buffer.itemCount.toLocaleString()} ${buffer.itemCount === 1 ? "item" : "items"}`;
+  // "direct": a replay of a window that failed before its run existed, so it has no window details.
+  if (buffer.closeReason === "direct") {
+    return <span>{items}, replayed from a window with no details</span>;
+  }
+  const reason = BUFFER_CLOSE_REASON[buffer.closeReason] ?? `closed (${buffer.closeReason})`;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <span>
+        {items}, {reason} {formatDurationMilliseconds(openMs, { style: "short" })} after the first
+      </span>
+      {buffer.maxItems !== undefined && buffer.maxDelayMs !== undefined ? (
+        <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1 text-xs">
+          <BufferLimitMeter
+            label="Items"
+            value={buffer.itemCount}
+            limit={buffer.maxItems}
+            reached={buffer.closeReason === "count"}
+            format={(n) => n.toLocaleString()}
+          />
+          <BufferLimitMeter
+            label="Time"
+            value={openMs}
+            limit={buffer.maxDelayMs}
+            reached={buffer.closeReason === "time"}
+            format={(ms) => formatDurationMilliseconds(ms, { style: "short" })}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function BufferLimitMeter({
+  label,
+  value,
+  limit,
+  reached,
+  format,
+}: {
+  label: string;
+  value: number;
+  limit: number;
+  reached: boolean;
+  format: (n: number) => string;
+}) {
+  const fraction = limit > 0 ? Math.min(1, value / limit) : 0;
+  return (
+    <>
+      <span className="text-text-dimmed">{label}</span>
+      <div className="relative h-1 w-full min-w-16 rounded-full bg-background-dimmed">
+        <div
+          className={cn(
+            "absolute left-0 top-0 h-full rounded-full",
+            reached ? "bg-tasks" : "bg-charcoal-500"
+          )}
+          style={{ width: `${Math.max(fraction * 100, 2)}%` }}
+        />
+      </div>
+      <span className={cn("tabular-nums", reached ? "text-text-bright" : "text-text-dimmed")}>
+        {format(value)} of {format(limit)}
+      </span>
+    </>
+  );
 }

@@ -7,6 +7,7 @@ import { heteroRunOpsPostgresTest, makeNShardRunOpsPostgresTest } from "@interna
 import type { RunOpsPrismaClient } from "@internal/run-ops-database";
 import type { PrismaClient } from "@trigger.dev/database";
 import { generateRunOpsId, generateRunOpsIdV2 } from "@trigger.dev/core/v3/isomorphic";
+import { PostgresRunStore } from "@internal/run-store";
 import { describe, expect, vi } from "vitest";
 import type { PrismaReplicaClient } from "~/db.server";
 import type { AuthenticatedEnvironment } from "~/services/apiAuth.server";
@@ -74,6 +75,8 @@ type MemberSeed = {
   status: "COMPLETED_SUCCESSFULLY" | "COMPLETED_WITH_ERRORS";
   output?: string;
   error?: unknown;
+  /** Run-engine shape: result on the TaskRun row, no TaskRunAttempt row. */
+  noAttempt?: boolean;
 };
 
 // Drop the TaskRunAttempt worker/queue FKs so attempts can be seeded without standing up
@@ -155,8 +158,11 @@ async function seedNewMember(
       isTest: false,
       taskEventStore: "taskEvent",
       depth: 0,
+      ...(m.noAttempt ? { output: m.output, error: m.error as any } : {}),
     },
   });
+
+  if (m.noAttempt) return;
 
   await prisma17.taskRunAttempt.create({
     data: {
@@ -408,71 +414,240 @@ describe("ApiBatchResultsPresenter split mode — real run-ops dedicated schema 
   oneShardTest(
     "a gen-2 member on an unconfigured shard is dropped without being read from a gen-1 store",
     async ({ legacyPrisma, newPrisma, shardPrismas }) => {
-      const shardPrisma = shardPrismas[0]!;
-      const ctx = await seedLegacyEnv(legacyPrisma, "gen2-unconfigured");
-      await relaxLegacyAttemptFk(legacyPrisma);
-      await relaxNewBatchItemFk(newPrisma);
+      // Catches: a shard-m (generation 3) member read from a gen-1 store instead of dropped.
+      for (const shardKey of ["m", "z"]) {
+        const shardPrisma = shardPrismas[0]!;
+        const ctx = await seedLegacyEnv(legacyPrisma, `gen2-unconfigured-${shardKey}`);
+        await relaxLegacyAttemptFk(legacyPrisma);
+        await relaxNewBatchItemFk(newPrisma);
 
-      // Shard "z" is not in the configured map; shard "a" is.
-      const unconfiguredId = generateRunOpsIdV2("z");
-      const legacyMemberId = generateLegacyCuid();
+        // Neither "m" nor "z" is in the configured map; shard "a" is.
+        const unconfiguredId = generateRunOpsIdV2(shardKey);
+        const legacyMemberId = generateLegacyCuid();
 
-      await seedNewMember(
-        shardPrisma,
-        { envId: ctx.environment.id, orgId: ctx.organization.id, projectId: ctx.project.id },
-        { id: unconfiguredId, friendlyId: "run_unconfigured", status: "COMPLETED_SUCCESSFULLY" }
-      );
-      await seedLegacyMember(legacyPrisma, ctx, {
-        id: legacyMemberId,
-        friendlyId: "run_legacy_member",
-        status: "COMPLETED_SUCCESSFULLY",
-      });
+        await seedNewMember(
+          shardPrisma,
+          { envId: ctx.environment.id, orgId: ctx.organization.id, projectId: ctx.project.id },
+          {
+            id: unconfiguredId,
+            friendlyId: `run_unconfigured_${shardKey}`,
+            status: "COMPLETED_SUCCESSFULLY",
+          }
+        );
+        await seedLegacyMember(legacyPrisma, ctx, {
+          id: legacyMemberId,
+          friendlyId: `run_legacy_member_${shardKey}`,
+          status: "COMPLETED_SUCCESSFULLY",
+        });
 
-      const batchFriendlyId = "batch_gen2_unconfigured";
-      await seedBatchOnNew(newPrisma, ctx.environment.id, batchFriendlyId, [
-        unconfiguredId,
-        legacyMemberId,
-      ]);
+        const batchFriendlyId = `batch_gen2_unconfigured_${shardKey}`;
+        await seedBatchOnNew(newPrisma, ctx.environment.id, batchFriendlyId, [
+          unconfiguredId,
+          legacyMemberId,
+        ]);
 
-      // A closure-based recorder, not a mock: it records the id sets each store is asked for,
-      // so the assertion is about real reads rather than about a test double's behaviour.
-      const askedOf = (label: string, target: RunOpsPrismaClient | PrismaClient) => {
-        const asked: string[][] = [];
-        const handle = {
-          ...target,
-          taskRun: {
-            findMany: (args: { where?: { id?: { in?: string[] } } }) => {
-              asked.push(args.where?.id?.in ?? []);
-              return (target as unknown as PrismaReplicaClient).taskRun.findMany(args as never);
+        // A closure-based recorder, not a mock: it records the id sets each store is asked for,
+        // so the assertion is about real reads rather than about a test double's behaviour.
+        const askedOf = (label: string, target: RunOpsPrismaClient | PrismaClient) => {
+          const asked: string[][] = [];
+          const handle = {
+            ...target,
+            taskRun: {
+              findMany: (args: { where?: { id?: { in?: string[] } } }) => {
+                asked.push(args.where?.id?.in ?? []);
+                return (target as unknown as PrismaReplicaClient).taskRun.findMany(args as never);
+              },
             },
-          },
-        } as unknown as PrismaReplicaClient;
-        return { label, asked, handle };
-      };
-      const genOneNew = askedOf("new", newPrisma);
-      const legacy = askedOf("legacy", legacyPrisma);
+          } as unknown as PrismaReplicaClient;
+          return { label, asked, handle };
+        };
+        const genOneNew = askedOf("new", newPrisma);
+        const legacy = askedOf("legacy", legacyPrisma);
 
-      const presenter = new ApiBatchResultsPresenter(throwingPrisma, throwingPrisma, {
-        splitEnabled: true,
-        newClient: genOneNew.handle,
-        legacyReplica: legacy.handle,
-        shardReplicas: new Map([["a", shardPrisma as unknown as PrismaReplicaClient]]),
-      });
+        const presenter = new ApiBatchResultsPresenter(throwingPrisma, throwingPrisma, {
+          splitEnabled: true,
+          newClient: genOneNew.handle,
+          legacyReplica: legacy.handle,
+          shardReplicas: new Map([["a", shardPrisma as unknown as PrismaReplicaClient]]),
+        });
 
-      const result = await presenter.call(batchFriendlyId, env(ctx));
+        const result = await presenter.call(batchFriendlyId, env(ctx));
 
-      // The legacy member still resolves; the unconfigured gen-2 member is dropped.
-      expect(result).toBeDefined();
-      expect(result!.items).toHaveLength(1);
-      expect(result!.items[0]).toMatchObject({ ok: true, id: "run_legacy_member" });
+        // The legacy member still resolves; the unconfigured gen-2 member is dropped.
+        expect(result).toBeDefined();
+        expect(result!.items).toHaveLength(1);
+        expect(result!.items[0]).toMatchObject({ ok: true, id: `run_legacy_member_${shardKey}` });
 
-      // The unconfigured id was never asked of a gen-1 store.
-      for (const store of [genOneNew, legacy]) {
-        for (const ids of store.asked) {
-          expect(ids).not.toContain(unconfiguredId);
+        // The unconfigured id was never asked of a gen-1 store.
+        for (const store of [genOneNew, legacy]) {
+          for (const ids of store.asked) {
+            expect(ids).not.toContain(unconfiguredId);
+          }
         }
       }
     },
     180_000
   );
+
+  // Catches: a batch id on shard m or z read from a configured shard's database instead of answered not found.
+  oneShardTest(
+    "a batch id on an unconfigured shard gives undefined, with split on and off",
+    async ({ legacyPrisma, newPrisma, shardPrismas }) => {
+      const shardPrisma = shardPrismas[0]!;
+      const ctx = await seedLegacyEnv(legacyPrisma, "gen2-unconfigured-batch");
+      const shardReplicas = new Map([["a", shardPrisma as unknown as PrismaReplicaClient]]);
+
+      for (const shardKey of ["m", "z"]) {
+        // The row sits only on configured shard "a": a read routed there would find it.
+        const batchFriendlyId = `batch_${generateRunOpsIdV2(shardKey)}`;
+        await shardPrisma.batchTaskRun.create({
+          data: {
+            friendlyId: batchFriendlyId,
+            runtimeEnvironmentId: ctx.environment.id,
+            runCount: 0,
+            runIds: [],
+            batchVersion: "runengine:v2",
+          },
+        });
+
+        for (const splitEnabled of [true, false]) {
+          const presenter = splitEnabled
+            ? new ApiBatchResultsPresenter(throwingPrisma, throwingPrisma, {
+                splitEnabled: true,
+                newClient: newPrisma as unknown as PrismaReplicaClient,
+                legacyReplica: legacyPrisma as unknown as PrismaReplicaClient,
+                shardReplicas,
+              })
+            : new ApiBatchResultsPresenter(
+                newPrisma as unknown as PrismaReplicaClient,
+                newPrisma as unknown as PrismaReplicaClient,
+                { splitEnabled: false, shardReplicas }
+              );
+
+          expect(await presenter.call(batchFriendlyId, env(ctx))).toBeUndefined();
+        }
+      }
+    },
+    180_000
+  );
+
+  // Catches: a change in which stores, and in what order, a batch id on shard m or z is read from.
+  oneShardTest(
+    "a batch id on an unconfigured shard is read from new then the legacy replica (the replica alone with split off)",
+    async ({ legacyPrisma, newPrisma, shardPrismas }) => {
+      const ctx = await seedLegacyEnv(legacyPrisma, "gen2-unconfigured-batch-order");
+      const reads: string[] = [];
+      const recording = (label: string, target: RunOpsPrismaClient | PrismaClient) =>
+        ({
+          batchTaskRun: {
+            findFirst: (args: unknown) => {
+              reads.push(label);
+              return (target as unknown as PrismaReplicaClient).batchTaskRun.findFirst(
+                args as never
+              );
+            },
+          },
+        }) as unknown as PrismaReplicaClient;
+      const shardReplicas = new Map([["a", recording("shard-a", shardPrismas[0]!)]]);
+
+      for (const shardKey of ["m", "z"]) {
+        const batchFriendlyId = `batch_${generateRunOpsIdV2(shardKey)}`;
+
+        reads.length = 0;
+        const split = new ApiBatchResultsPresenter(throwingPrisma, throwingPrisma, {
+          splitEnabled: true,
+          newClient: recording("new", newPrisma),
+          legacyReplica: recording("legacy-replica", legacyPrisma),
+          shardReplicas,
+        });
+        expect(await split.call(batchFriendlyId, env(ctx))).toBeUndefined();
+        expect(reads).toEqual(["new", "legacy-replica"]);
+
+        reads.length = 0;
+        const passthrough = new ApiBatchResultsPresenter(
+          throwingPrisma,
+          recording("replica", newPrisma),
+          { splitEnabled: false, shardReplicas }
+        );
+        expect(await passthrough.call(batchFriendlyId, env(ctx))).toBeUndefined();
+        expect(reads).toEqual(["replica"]);
+      }
+    },
+    180_000
+  );
+
+  // A gen-2 BATCH id is minted onto its shard, so the batch row (not just its members) lives
+  // only there. Both read paths must route the row by its own id; before this, the gen-1
+  // probes missed and the endpoint 404'd for a batch that `batch.retrieve` found. The batch is
+  // seeded in the run-engine shape (members in `runIds`, no item rows, results on the run rows
+  // with no attempt rows), which the presenter used to answer with an empty list.
+  for (const splitEnabled of [true, false]) {
+    oneShardTest(
+      `a gen-2 batch whose row lives only on its shard returns its members (split ${
+        splitEnabled ? "on" : "off"
+      })`,
+      async ({ legacyPrisma, newPrisma, shardPrismas }) => {
+        const shardPrisma = shardPrismas[0]!;
+        const ctx = await seedLegacyEnv(legacyPrisma, `gen2-batch-row-${splitEnabled}`);
+
+        const memberIds = [generateRunOpsIdV2("a"), generateRunOpsIdV2("a")];
+        for (const [i, id] of memberIds.entries()) {
+          await seedNewMember(
+            shardPrisma,
+            { envId: ctx.environment.id, orgId: ctx.organization.id, projectId: ctx.project.id },
+            {
+              id,
+              // Real shape: the friendly id carries the internal id, so it routes to the shard too.
+              friendlyId: `run_${id}`,
+              status: "COMPLETED_SUCCESSFULLY",
+              output: JSON.stringify({ i }),
+              noAttempt: true,
+            }
+          );
+        }
+
+        // Run-engine shape: no item rows, members are the run friendly ids in `runIds`, in order.
+        const batchFriendlyId = `batch_${generateRunOpsIdV2("a")}`;
+        await shardPrisma.batchTaskRun.create({
+          data: {
+            friendlyId: batchFriendlyId,
+            runtimeEnvironmentId: ctx.environment.id,
+            runCount: memberIds.length,
+            runIds: memberIds.map((id) => `run_${id}`),
+            batchVersion: "runengine:v2",
+          },
+        });
+
+        const shardReplicas = new Map([["a", shardPrisma as unknown as PrismaReplicaClient]]);
+        const presenter = splitEnabled
+          ? new ApiBatchResultsPresenter(throwingPrisma, throwingPrisma, {
+              splitEnabled: true,
+              newClient: newPrisma as unknown as PrismaReplicaClient,
+              legacyReplica: legacyPrisma as unknown as PrismaReplicaClient,
+              shardReplicas,
+            })
+          : // Passthrough hydrates members through the primary handle; the REPLICA (where the row
+            // is read without the fix) is the gen-1 store, which does not hold this batch.
+            new ApiBatchResultsPresenter(
+              shardPrisma as unknown as PrismaReplicaClient,
+              newPrisma as unknown as PrismaReplicaClient,
+              { splitEnabled: false, shardReplicas },
+              new PostgresRunStore({
+                prisma: shardPrisma as any,
+                readOnlyPrisma: shardPrisma as any,
+              })
+            );
+
+        const result = await presenter.call(batchFriendlyId, env(ctx));
+
+        expect(result).toBeDefined();
+        expect(result!.id).toBe(batchFriendlyId);
+        expect(result!.items.map((item) => (item as { output?: string }).output)).toEqual([
+          JSON.stringify({ i: 0 }),
+          JSON.stringify({ i: 1 }),
+        ]);
+      },
+      180_000
+    );
+  }
 });

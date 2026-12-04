@@ -1,5 +1,5 @@
 import { getFormProps, getInputProps, useForm } from "@conform-to/react";
-import { parseWithZod } from "@conform-to/zod/v4";
+import { parseWithZod } from "~/utils/conform";
 import { EnvelopeIcon, NoSymbolIcon, UserPlusIcon } from "@heroicons/react/20/solid";
 import { DialogClose } from "@radix-ui/react-dialog";
 import { Form, useActionData, useFetcher, useNavigation } from "@remix-run/react";
@@ -17,7 +17,13 @@ import { PageBody, PageContainer } from "~/components/layout/AppLayout";
 import { Button, ButtonContent, LinkButton } from "~/components/primitives/Buttons";
 import { PermissionButton } from "~/components/primitives/PermissionButton";
 import { DateTime } from "~/components/primitives/DateTime";
-import { Dialog, DialogContent, DialogHeader, DialogTrigger } from "~/components/primitives/Dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "~/components/primitives/Dialog";
 import { Fieldset } from "~/components/primitives/Fieldset";
 import { FormButtons } from "~/components/primitives/FormButtons";
 import { FormError } from "~/components/primitives/FormError";
@@ -26,6 +32,7 @@ import { InputGroup } from "~/components/primitives/InputGroup";
 import { InputNumberStepper } from "~/components/primitives/InputNumberStepper";
 import { Label } from "~/components/primitives/Label";
 import { NavBar, PageAccessories, PageTitle } from "~/components/primitives/PageHeader";
+import { SettingsContainer } from "~/components/primitives/SettingsLayout";
 import { Paragraph } from "~/components/primitives/Paragraph";
 import * as Property from "~/components/primitives/PropertyTable";
 import { Select, SelectItem, SelectLinkItem } from "~/components/primitives/Select";
@@ -35,19 +42,22 @@ import { $replica, prisma } from "~/db.server";
 import { useShowSelfServe } from "~/hooks/useShowSelfServe";
 import { useOrganization } from "~/hooks/useOrganizations";
 import { useUser } from "~/hooks/useUser";
+import { setOrgMemberRole } from "~/models/orgMember.server";
 import { removeTeamMember } from "~/models/removeTeamMember.server";
 import { redirectWithSuccessMessage } from "~/models/message.server";
 import { resolveOrgIdFromSlugForUser } from "~/models/organization.server";
 import { getUserId } from "~/services/session.server";
+import { hasAuditLogsAccess } from "~/services/auditLogs/auditLogsAccess.server";
+import { getImpersonationState } from "~/services/impersonation.server";
 import { TeamPresenter } from "~/presenters/TeamPresenter.server";
 import { getCurrentPlan, getSelfServePurchaseBlockReason } from "~/services/platform.v3.server";
-import { rbac } from "~/services/rbac.server";
 import { ssoController } from "~/services/sso.server";
 import { dashboardAction, dashboardLoader } from "~/services/routeBuilders/dashboardBuilder";
 import { cn } from "~/utils/cn";
 import { formatCurrency, formatNumber } from "~/utils/numberFormatter";
 import {
   inviteTeamMemberPath,
+  organizationAuditLogPath,
   organizationRolesPath,
   organizationTeamPath,
   resendInvitePath,
@@ -76,7 +86,7 @@ export const loader = dashboardLoader(
     },
     authorization: { action: "read", resource: { type: "members" } },
   },
-  async ({ user, ability, context }) => {
+  async ({ request, user, ability, context }) => {
     const orgId = context.organizationId;
     if (!orgId) {
       throw new Response("Not Found", { status: 404 });
@@ -93,8 +103,11 @@ export const loader = dashboardLoader(
     }
 
     // Pre-compute manage authority server-side so the UI gating matches
-    // the action gating (the action enforces it independently). Seat
-    // purchases are a billing operation, so they gate on manage:billing.
+    // the action gating (the action enforces it independently). Inviting
+    // (write:members) is separate from removing members and changing roles
+    // (manage:members). Seat purchases are a billing operation, so they gate
+    // on manage:billing.
+    const canInviteMembers = ability.can("write", { type: "members" });
     const canManageMembers = ability.can("manage", { type: "members" });
     const canManageBilling = ability.can("manage", { type: "billing" });
 
@@ -104,7 +117,21 @@ export const loader = dashboardLoader(
     const policy = await ssoController.getMembershipPolicy(orgId);
     const manualMembershipAllowed = policy.isOk() ? policy.value.manualMembershipAllowed : true;
 
-    return typedjson({ ...result, canManageMembers, canManageBilling, manualMembershipAllowed });
+    // Each member's "View activity" link: shown where the org has the audit log, enabled for roles
+    // that can read it. The page checks both again.
+    const { isImpersonating } = await getImpersonationState(request, user.id);
+    const auditLog = (await hasAuditLogsAccess({ admin: user.admin, isImpersonating }, orgId))
+      ? { canView: ability.can("manage", { type: "audit-logs" }) }
+      : null;
+
+    return typedjson({
+      ...result,
+      canInviteMembers,
+      canManageMembers,
+      canManageBilling,
+      manualMembershipAllowed,
+      auditLog,
+    });
   }
 );
 
@@ -166,7 +193,17 @@ export const action = dashboardAction(
       if (submission.status !== "success") {
         return json(submission.reply());
       }
-      const result = await rbac.setUserRole({
+      // The RBAC plugin refuses a non-member too; this answers with a clear 400 before calling it.
+      const targetMember = await prisma.orgMember.findFirst({
+        where: { userId: submission.value.userId, organizationId: orgId },
+        select: { id: true },
+      });
+      if (!targetMember) {
+        return json({ ok: false, error: "Not a member of this organization" } as const, {
+          status: 400,
+        });
+      }
+      const result = await setOrgMemberRole({
         userId: submission.value.userId,
         organizationId: orgId,
         roleId: submission.value.roleId,
@@ -316,6 +353,9 @@ type Member = UseDataFunctionReturn<typeof loader>["members"][number];
 type Invite = UseDataFunctionReturn<typeof loader>["invites"][number];
 type Role = UseDataFunctionReturn<typeof loader>["roles"][number];
 
+const soleOwnerMessage =
+  "An organization needs at least one Owner. Make someone else an Owner first.";
+
 export default function Page() {
   const {
     members,
@@ -329,9 +369,12 @@ export default function Page() {
     roles,
     assignableRoleIds,
     memberRoles,
+    soleOwnerUserId,
+    canInviteMembers,
     canManageMembers,
     canManageBilling,
     manualMembershipAllowed,
+    auditLog,
   } = useTypedLoaderData<typeof loader>();
   // Build a userId → roleId map so the dropdown's defaultValue matches
   // each member's current assignment without re-querying.
@@ -393,9 +436,9 @@ export default function Page() {
               content="Membership is managed by Directory Sync"
               disableHoverableContent
             />
-          ) : !canManageMembers ? (
-            // Gate the invite affordance on manage:members. The action
-            // route enforces this independently — hiding it here just
+          ) : !canInviteMembers ? (
+            // Gate the invite affordance on write:members. The action
+            // route enforces this independently — disabling it here just
             // avoids dead UI for non-managers.
             <SimpleTooltip
               button={
@@ -438,7 +481,7 @@ export default function Page() {
       <PageBody scrollable={false}>
         <div className="grid max-h-full min-h-full grid-rows-[1fr_auto]">
           <div className="overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-surface-control">
-            <div className="mx-auto max-w-3xl px-4 pb-4 pt-20">
+            <SettingsContainer className="pb-4">
               {invites.length > 0 && (
                 <>
                   <Header2 className="mb-3 mt-4">Pending invites</Header2>
@@ -455,8 +498,13 @@ export default function Page() {
                           </Paragraph>
                         </div>
                         <div className="flex grow items-center justify-end gap-x-2">
-                          <ResendButton invite={invite} canManageMembers={canManageMembers} />
-                          <RevokeButton invite={invite} canManageMembers={canManageMembers} />
+                          <ResendButton
+                            key={new Date(invite.updatedAt).getTime()}
+                            invite={invite}
+                            canInviteMembers={canInviteMembers}
+                            isOwnInvite={invite.inviter.id === user.id}
+                          />
+                          <RevokeButton invite={invite} canInviteMembers={canInviteMembers} />
                         </div>
                       </li>
                     ))}
@@ -496,24 +544,45 @@ export default function Page() {
                     </div>
                     <RolePicker
                       memberUserId={member.user.id}
+                      isSelf={member.user.id === user.id}
+                      isSoleOwner={member.user.id === soleOwnerUserId}
                       currentRoleId={memberRoleByUserId.get(member.user.id) ?? null}
                       roles={roles}
                       assignableRoleIds={assignableRoleIds}
                       canManageMembers={canManageMembers}
                     />
-                    <div className="justify-self-end">
+                    <div className="flex items-center gap-2 justify-self-end">
+                      {auditLog ? (
+                        auditLog.canView ? (
+                          <LinkButton
+                            to={organizationAuditLogPath(organization, { actor: member.user.id })}
+                            variant="minimal/small"
+                          >
+                            View activity
+                          </LinkButton>
+                        ) : (
+                          <Button
+                            variant="minimal/small"
+                            disabled
+                            tooltip="You don't have permission to view the audit log"
+                          >
+                            View activity
+                          </Button>
+                        )
+                      ) : null}
                       <LeaveRemoveButton
                         userId={user.id}
                         member={member}
                         memberCount={members.length}
                         canManageMembers={canManageMembers}
                         manualMembershipAllowed={manualMembershipAllowed}
+                        isSoleOwner={member.user.id === soleOwnerUserId}
                       />
                     </div>
                   </div>
                 ))}
               </div>
-            </div>
+            </SettingsContainer>
           </div>
 
           <div className="flex h-fit w-full items-center gap-3 border-t border-grid-bright bg-background-bright p-[0.86rem] pl-4">
@@ -591,18 +660,25 @@ function LeaveRemoveButton({
   memberCount,
   canManageMembers,
   manualMembershipAllowed,
+  isSoleOwner,
 }: {
   userId: string;
   member: Member;
   memberCount: number;
   canManageMembers: boolean;
   manualMembershipAllowed: boolean;
+  isSoleOwner: boolean;
 }) {
   const organization = useOrganization();
 
-  // Directory-managed membership: neither removing others nor leaving is
-  // allowed — the directory drives membership. Enforced server-side too.
-  if (!manualMembershipAllowed) {
+  // Neither leaving nor removing is allowed when the directory drives
+  // membership, or when this is the org's only Owner. Enforced server-side too.
+  const blockedReason = !manualMembershipAllowed
+    ? "Membership is managed by Directory Sync"
+    : isSoleOwner && memberCount > 1
+      ? soleOwnerMessage
+      : null;
+  if (blockedReason) {
     const isSelf = userId === member.user.id;
     return (
       <SimpleTooltip
@@ -615,7 +691,7 @@ function LeaveRemoveButton({
           </ButtonContent>
         }
         disableHoverableContent
-        content="Membership is managed by Directory Sync"
+        content={blockedReason}
       />
     );
   }
@@ -694,12 +770,16 @@ function LeaveRemoveButton({
 // truth, so this is a UI-affordance layer only.
 function RolePicker({
   memberUserId,
+  isSelf,
+  isSoleOwner,
   currentRoleId,
   roles,
   assignableRoleIds,
   canManageMembers,
 }: {
   memberUserId: string;
+  isSelf: boolean;
+  isSoleOwner: boolean;
   currentRoleId: string | null;
   roles: Role[];
   assignableRoleIds: string[];
@@ -707,6 +787,10 @@ function RolePicker({
 }) {
   const organization = useOrganization();
   const fetcher = useFetcher<{ ok: boolean; error?: string } | { ok: true }>();
+  // Changing your own role can remove your permission to change it back,
+  // so it waits here for confirmation instead of submitting straight away.
+  const [pendingRoleId, setPendingRoleId] = useState<string | null>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const assignable = new Set(assignableRoleIds);
   // With no RBAC plugin installed, the loader returns no roles —
   // render nothing rather than an empty dropdown.
@@ -715,6 +799,15 @@ function RolePicker({
   const isSubmitting = fetcher.state === "submitting";
   const error =
     fetcher.data && "error" in fetcher.data && fetcher.data.error ? fetcher.data.error : null;
+  const roleName = (id: string | string[] | null) =>
+    roles.find((r) => r.id === id)?.name ?? "No role";
+  const submitRole = (roleId: string) =>
+    fetcher.submit({ _formType: "set-role", userId: memberUserId, roleId }, { method: "post" });
+  const disabledReason = !canManageMembers
+    ? "You don't have permission to change roles"
+    : isSoleOwner
+      ? soleOwnerMessage
+      : null;
 
   const picker = (
     <Select
@@ -725,9 +818,9 @@ function RolePicker({
       value={currentRoleId ?? ""}
       items={roles}
       variant="tertiary/small"
-      disabled={!canManageMembers || isSubmitting}
+      disabled={disabledReason !== null || isSubmitting}
       dropdownIcon
-      text={(v) => roles.find((r) => r.id === v)?.name ?? "No role"}
+      text={roleName}
       setValue={(next) => {
         if (typeof next !== "string" || next === (currentRoleId ?? "")) return;
         // Upgrade-link rows have a value too (Ariakit needs one to
@@ -736,10 +829,11 @@ function RolePicker({
         // submit the role-change form. The Link navigates the user
         // to the plan-selection page; we just bail here.
         if (!assignable.has(next)) return;
-        fetcher.submit(
-          { _formType: "set-role", userId: memberUserId, roleId: next },
-          { method: "post" }
-        );
+        if (isSelf) {
+          setPendingRoleId(next);
+          return;
+        }
+        submitRole(next);
       }}
     >
       {(items) =>
@@ -760,15 +854,15 @@ function RolePicker({
   );
 
   return (
-    <div className="flex flex-col items-end gap-1">
-      {canManageMembers ? (
+    <div ref={wrapperRef} className="flex flex-col items-end gap-1">
+      {disabledReason === null ? (
         picker
       ) : (
         // Disabled <Select> swallows hover events on its own, so wrap it
         // in a div the tooltip can attach to.
         <SimpleTooltip
           button={<div className="cursor-not-allowed">{picker}</div>}
-          content="You don't have permission to change roles"
+          content={disabledReason}
           disableHoverableContent
         />
       )}
@@ -777,6 +871,49 @@ function RolePicker({
           {error}
         </span>
       ) : null}
+      <Dialog
+        open={pendingRoleId !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingRoleId(null);
+        }}
+      >
+        <DialogContent
+          className="sm:max-w-md"
+          onCloseAutoFocus={(event) => {
+            // No DialogTrigger here, so return focus to the role picker.
+            event.preventDefault();
+            wrapperRef.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Change your role</DialogTitle>
+          </DialogHeader>
+          <Paragraph variant="small" className="pb-4 pt-2">
+            You're changing your own role from{" "}
+            <span className="text-text-bright">{roleName(currentRoleId)}</span> to{" "}
+            <span className="text-text-bright">{roleName(pendingRoleId)}</span>. You may lose
+            permission to manage members, billing and roles. Only another Owner can change it back.
+          </Paragraph>
+          <FormButtons
+            confirmButton={
+              <Button
+                variant="danger/medium"
+                onClick={() => {
+                  if (pendingRoleId) submitRole(pendingRoleId);
+                  setPendingRoleId(null);
+                }}
+              >
+                Change role
+              </Button>
+            }
+            cancelButton={
+              <DialogClose asChild>
+                <Button variant="secondary/medium">Cancel</Button>
+              </DialogClose>
+            }
+          />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -844,22 +981,26 @@ function initialCooldown(updatedAt: Date | string): number {
   return remaining > 0 ? remaining : 0;
 }
 
-function ResendButton({ invite, canManageMembers }: { invite: Invite; canManageMembers: boolean }) {
+function ResendButton({
+  invite,
+  canInviteMembers,
+  isOwnInvite,
+}: {
+  invite: Invite;
+  canInviteMembers: boolean;
+  // resendInvite only resends invites the current user sent.
+  isOwnInvite: boolean;
+}) {
   const navigation = useNavigation();
+  // Pending through the redirect too, until the Team page reloads with the invite's new updatedAt.
   const isSubmitting =
-    navigation.state === "submitting" &&
+    navigation.state !== "idle" &&
     navigation.formAction === resendInvitePath() &&
     navigation.formData?.get("inviteId") === invite.id;
-  const prevSubmitting = useRef(false);
+  // Starts from the invite's updatedAt, which only a resend moves; the caller keys this on it, so a
+  // resend restarts the countdown and a refused one doesn't.
   const [cooldown, setCooldown] = useState(() => initialCooldown(invite.updatedAt));
   const intervalRef = useRef<ReturnType<typeof setInterval>>();
-
-  useEffect(() => {
-    if (prevSubmitting.current && !isSubmitting) {
-      setCooldown(RESEND_COOLDOWN_SECONDS);
-    }
-    prevSubmitting.current = isSubmitting;
-  }, [isSubmitting]);
 
   const cooldownActive = cooldown > 0;
   useEffect(() => {
@@ -878,7 +1019,7 @@ function ResendButton({ invite, canManageMembers }: { invite: Invite; canManageM
     return () => clearInterval(intervalRef.current);
   }, [cooldownActive]);
 
-  const isDisabled = isSubmitting || cooldown > 0 || !canManageMembers;
+  const isDisabled = isSubmitting || cooldown > 0 || !canInviteMembers || !isOwnInvite;
 
   return (
     <Form method="post" action={resendInvitePath()} className="flex">
@@ -887,7 +1028,13 @@ function ResendButton({ invite, canManageMembers }: { invite: Invite; canManageM
         type="submit"
         variant="secondary/small"
         disabled={isDisabled}
-        tooltip={canManageMembers ? undefined : "You don't have permission to manage team members"}
+        tooltip={
+          !canInviteMembers
+            ? "You don't have permission to resend invites"
+            : !isOwnInvite
+              ? "Only the person who sent this invite can resend it"
+              : undefined
+        }
       >
         {isSubmitting ? (
           "Sending…"
@@ -901,7 +1048,7 @@ function ResendButton({ invite, canManageMembers }: { invite: Invite; canManageM
   );
 }
 
-function RevokeButton({ invite, canManageMembers }: { invite: Invite; canManageMembers: boolean }) {
+function RevokeButton({ invite, canInviteMembers }: { invite: Invite; canInviteMembers: boolean }) {
   const organization = useOrganization();
 
   return (
@@ -916,12 +1063,10 @@ function RevokeButton({ invite, canManageMembers }: { invite: Invite; canManageM
             LeadingIcon={NoSymbolIcon}
             leadingIconClassName="text-white"
             aria-label="Revoke invite"
-            disabled={!canManageMembers}
+            disabled={!canInviteMembers}
           />
         }
-        content={
-          canManageMembers ? "Revoke invite" : "You don't have permission to manage team members"
-        }
+        content={canInviteMembers ? "Revoke invite" : "You don't have permission to revoke invites"}
         disableHoverableContent
         asChild
       />

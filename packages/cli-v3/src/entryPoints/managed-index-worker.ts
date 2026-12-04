@@ -13,10 +13,12 @@ import {
   TracingSDK,
 } from "@trigger.dev/core/v3/workers";
 import { sendMessageInCatalog, ZodSchemaParsedError } from "@trigger.dev/core/v3/zodMessageHandler";
+import { collectTaskMachines } from "@trigger.dev/core/v3/schemas";
 import { readFile } from "node:fs/promises";
 import sourceMapSupport from "source-map-support";
 import { registerResources } from "../indexing/registerResources.js";
 import { reportTaskIdCollisions } from "../indexing/reportTaskIdCollisions.js";
+import { reportWebhookIndexingErrors } from "../indexing/reportWebhookIndexingErrors.js";
 import { env } from "std-env";
 import { normalizeImportPath } from "../utilities/normalizeImportPath.js";
 import { detectRuntimeVersion } from "@trigger.dev/core/v3/build";
@@ -115,13 +117,22 @@ const { buildManifest, importErrors, config, timings } = await bootstrap();
 // Fail indexing if two task definitions share an id (across files and task
 // types). The catalog keys tasks by id, so without this the second definition
 // would silently overwrite the first.
-if (await reportTaskIdCollisions(safeSend)) {
+if (await reportWebhookIndexingErrors(safeSend)) {
   // Give the message time to flush before the parent kills the worker.
   await new Promise<void>((resolve) => setTimeout(resolve, 10));
   process.exit(0);
 }
 
+if (await reportTaskIdCollisions(safeSend)) {
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  process.exit(0);
+}
+
 let tasks = await convertSchemasToJsonSchemas(resourceCatalog.listTaskManifests());
+
+// One image is built per machine, so its definition goes to the manifest once, not on each task.
+const machines = collectTaskMachines(tasks);
+tasks = tasks.map(({ namedMachine: _, ...task }) => task);
 
 // If the config has retry defaults, we need to apply them to all tasks that don't have any retry settings
 if (config.retries?.default) {
@@ -172,6 +183,7 @@ if (typeof config.machine === "string") {
       return {
         ...task,
         machine: {
+          ...task.machine,
           preset: config.machine,
         },
       } satisfies TaskManifest;
@@ -193,16 +205,20 @@ await sendMessageInCatalog(
       skills: resourceCatalog.listSkillManifests(),
       webhookEndpoints: resourceCatalog.listWebhookEndpointManifests(),
       webhookSubscribers: resourceCatalog.listWebhookSubscribers(),
+      unclaimedSessionWebhooks: resourceCatalog.listUnclaimedSessionWebhooks(),
       queues: resourceCatalog.listQueueManifests(),
       concurrencyLimits: resourceCatalog.listConcurrencyLimitManifests(),
+      machines: machines.length > 0 ? machines : undefined,
       configPath: buildManifest.configPath,
       runtime: buildManifest.runtime,
       runtimeVersion: detectRuntimeVersion(),
       workerEntryPoint: buildManifest.runWorkerEntryPoint,
+      compiledWorkerPath: buildManifest.compiledRunWorkerPath,
       controllerEntryPoint: buildManifest.runControllerEntryPoint,
       loaderEntryPoint: buildManifest.loaderEntryPoint,
       customConditions: buildManifest.customConditions,
       initEntryPoint: buildManifest.initEntryPoint,
+      compileCacheDir: buildManifest.compileCacheDir,
       processKeepAlive:
         typeof processKeepAlive === "object"
           ? processKeepAlive

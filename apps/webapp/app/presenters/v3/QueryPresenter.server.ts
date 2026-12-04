@@ -16,12 +16,15 @@ export type QueryHistoryItem = {
   filterTo: Date | null;
 };
 
+/** How many recent queries the history shows. */
+export const QUERY_HISTORY_LIMIT = 20;
+
 export class QueryPresenter extends BasePresenter {
   public async call({ organizationId }: { organizationId: string }) {
     const history = await this._replica.customerQuery.findMany({
       where: { organizationId },
       orderBy: { createdAt: "desc" },
-      take: 20,
+      take: QUERY_HISTORY_LIMIT,
       select: {
         id: true,
         query: true,
@@ -39,19 +42,17 @@ export class QueryPresenter extends BasePresenter {
 
     return {
       defaultQuery,
-      history: history.map(
-        (q): QueryHistoryItem => ({
-          id: q.id,
-          query: q.query,
-          scope: q.scope.toLowerCase() as QueryScope,
-          createdAt: q.createdAt,
-          userName: q.user?.displayName ?? q.user?.name ?? null,
-          title: q.title,
-          filterPeriod: q.filterPeriod,
-          filterFrom: q.filterFrom,
-          filterTo: q.filterTo,
-        })
-      ),
+      history: history.map((q): QueryHistoryItem => ({
+        id: q.id,
+        query: q.query,
+        scope: q.scope.toLowerCase() as QueryScope,
+        createdAt: q.createdAt,
+        userName: q.user?.displayName ?? q.user?.name ?? null,
+        title: q.title,
+        filterPeriod: q.filterPeriod,
+        filterFrom: q.filterFrom,
+        filterTo: q.filterTo,
+      })),
     };
   }
 }

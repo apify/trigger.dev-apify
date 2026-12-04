@@ -1,7 +1,10 @@
 import { type LoaderFunctionArgs, json } from "@remix-run/server-runtime";
 import { type GetDeploymentResponseBody } from "@trigger.dev/core/v3";
+import { workerMachinesOf } from "@trigger.dev/core/v3/schemas";
 import { z } from "zod";
 import { prisma } from "~/db.server";
+import { env } from "~/env.server";
+import { resolveDeployBaseImages } from "~/v3/deployBaseImages.server";
 import { authenticateApiKeyWithScope } from "~/services/apiAuth.server";
 import { logger } from "~/services/logger.server";
 
@@ -61,10 +64,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       version: deployment.version,
       imageReference: deployment.imageReference,
       imagePlatform: deployment.imagePlatform,
+      supportsMachineImages: true,
       commitSHA: deployment.commitSHA,
       externalId: deployment.externalId ?? undefined,
+      createdAt: deployment.createdAt.toISOString(),
       externalBuildData:
         deployment.externalBuildData as GetDeploymentResponseBody["externalBuildData"],
+      baseImages: resolveDeployBaseImages(deployment.runtime, {
+        base: env.DEPLOY_BASE_IMAGES,
+        buildBase: env.DEPLOY_BUILD_BASE_IMAGES,
+      }),
       errorData: deployment.errorData as GetDeploymentResponseBody["errorData"],
       canceledReason: deployment.canceledReason,
       worker: deployment.worker
@@ -77,6 +86,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
               filePath: task.filePath,
               exportName: task.exportName ?? "@deprecated",
             })),
+            machines: workerMachinesOf(deployment.worker.metadata),
           }
         : undefined,
       integrationDeployments:

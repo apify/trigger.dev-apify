@@ -12,9 +12,8 @@ import {
   type PreviewBranchActivity,
 } from "~/utils/previewAutoArchive";
 import { archiveBranchesMutation } from "./branchArchiveMutation.server";
+import { deleteEnvironmentSignalStreams } from "./realtime/environmentSignals.server";
 import { logger } from "./logger.server";
-import { FEATURE_FLAG } from "~/v3/featureFlags";
-import { makeFlag } from "~/v3/featureFlags.server";
 import { trail } from "agentcrumbs"; // @crumbs
 
 const crumb = trail("webapp"); // @crumbs
@@ -48,22 +47,6 @@ export async function previewBranchActivity(prisma: PrismaClientOrTransaction, i
   return new Map(rows.map((row) => [row.id, row]));
 }
 
-export function isPreviewAutoArchiveEnabled(
-  prisma: PrismaClientOrTransaction,
-  organizationFlags: unknown
-) {
-  return makeFlag(prisma)({
-    key: FEATURE_FLAG.previewAutoArchiveEnabled,
-    defaultValue: false,
-    overrides:
-      organizationFlags &&
-      typeof organizationFlags === "object" &&
-      !Array.isArray(organizationFlags)
-        ? (organizationFlags as Record<string, unknown>)
-        : undefined,
-  });
-}
-
 type DuePolicy = {
   id: string;
   previewAutoArchiveAfterDays: number;
@@ -71,9 +54,10 @@ type DuePolicy = {
   previewAutoArchiveNextCheckAt: Date;
   previewAutoArchiveCursorCreatedAt: Date | null;
   previewAutoArchiveCursorId: string | null;
+  organizationId: string;
+  organizationStreamBasinName: string | null;
   projectDeletedAt: Date | null;
   organizationDeletedAt: Date | null;
-  organizationFlags: Prisma.JsonValue;
 };
 
 type ArchiveBranch = Pick<RuntimeEnvironment, "id" | "slug" | "branchName" | "createdAt">;
@@ -82,12 +66,12 @@ type ArchiveBranch = Pick<RuntimeEnvironment, "id" | "slug" | "branchName" | "cr
 function previewArchiveDueQuery(now: Date) {
   // Prisma cannot express FOR UPDATE SKIP LOCKED. Claim and read the next due policy
   // together so concurrent workers take different roots. OF e locks only the environment,
-  // while the joins provide tenant deletion and rollout state without extra lookups.
+  // while the joins provide tenant deletion state without extra lookups.
   return Prisma.sql`
     SELECT e.id, e."previewAutoArchiveAfterDays", e."previewAutoArchiveExcludedBranches",
       e."previewAutoArchiveNextCheckAt", e."previewAutoArchiveCursorCreatedAt", e."previewAutoArchiveCursorId",
-      p."deletedAt" AS "projectDeletedAt", o."deletedAt" AS "organizationDeletedAt",
-      o."featureFlags" AS "organizationFlags"
+      e."organizationId", o."streamBasinName" AS "organizationStreamBasinName",
+      p."deletedAt" AS "projectDeletedAt", o."deletedAt" AS "organizationDeletedAt"
     FROM "RuntimeEnvironment" e
     JOIN "Project" p ON p.id = e."projectId"
     JOIN "Organization" o ON o.id = e."organizationId"
@@ -133,6 +117,7 @@ export async function previewAutoArchiveCount(
         scheduled: 0,
         inProgress: 0,
         protectedBranches: [] as string[],
+        ready: [] as string[],
         partial: branches.length > PREVIEW_LIMIT,
       };
       for (const branch of sample) {
@@ -152,6 +137,7 @@ export async function previewAutoArchiveCount(
             break;
           case "ready":
             result.count++;
+            result.ready.push(branch.branchName!);
             break;
           case "scheduled":
             result.scheduled++;
@@ -172,25 +158,38 @@ export async function savePreviewAutoArchivePolicy(
   prisma: PrismaClient,
   parentId: string,
   input: { days: number | null; excludedBranches: string[] },
-  now = new Date()
-) {
+  now = new Date(),
+  /** When set, saves only if this is still the stored policy. */
+  expected?: { days: number | null; excludedBranches: string[] }
+): Promise<{ stale: true } | undefined> {
   const { days, excludedBranches } = PreviewAutoArchivePolicy.parse(input);
-  await prisma.runtimeEnvironment.update({
+  const where = {
+    id: parentId,
+    type: "PREVIEW" as const,
+    parentEnvironmentId: null,
+    isBranchableEnvironment: true,
+    archivedAt: null,
+  };
+  const data = {
+    previewAutoArchiveAfterDays: days,
+    previewAutoArchiveExcludedBranches: excludedBranches,
+    previewAutoArchiveNextCheckAt: days === null ? null : now,
+    previewAutoArchiveCursorCreatedAt: null,
+    previewAutoArchiveCursorId: null,
+  };
+  if (!expected) {
+    await prisma.runtimeEnvironment.update({ where, data });
+    return;
+  }
+  const written = await prisma.runtimeEnvironment.updateMany({
     where: {
-      id: parentId,
-      type: "PREVIEW",
-      parentEnvironmentId: null,
-      isBranchableEnvironment: true,
-      archivedAt: null,
+      ...where,
+      previewAutoArchiveAfterDays: expected.days,
+      previewAutoArchiveExcludedBranches: { equals: expected.excludedBranches },
     },
-    data: {
-      previewAutoArchiveAfterDays: days,
-      previewAutoArchiveExcludedBranches: excludedBranches,
-      previewAutoArchiveNextCheckAt: days === null ? null : now,
-      previewAutoArchiveCursorCreatedAt: null,
-      previewAutoArchiveCursorId: null,
-    },
+    data,
   });
+  return written.count === 0 ? { stale: true } : undefined;
 }
 
 /** At most four database pages globally, even with duplicate jobs or many webapp
@@ -230,17 +229,14 @@ export async function processPreviewAutoArchivePage(
               previewAutoArchiveCursorId: null,
             },
           });
-          return { parentId: parent.id, scanned: 0, candidates: 0, archived: [], complete: true };
-        }
-        if (!(await isPreviewAutoArchiveEnabled(tx, parent.organizationFlags))) {
-          crumb("preview archive rollout disabled", { parentId: parent.id }); // @crumbs
-          // Keep durable progress and policy for re-enablement, without rescanning a
-          // disabled organization on every tick or starving other due projects.
-          await tx.runtimeEnvironment.update({
-            where: { id: parent.id },
-            data: { previewAutoArchiveNextCheckAt: new Date(now.getTime() + HOUR_MS) },
-          });
-          return { parentId: parent.id, scanned: 0, candidates: 0, archived: [], complete: true };
+          return {
+            parentId: parent.id,
+            scanned: 0,
+            candidates: 0,
+            archived: [],
+            archivedStreams: [],
+            complete: true,
+          };
         }
         const cutoff = new Date(
           now.getTime() - parent.previewAutoArchiveAfterDays * PREVIEW_AUTO_ARCHIVE_DAY_MS
@@ -316,11 +312,23 @@ export async function processPreviewAutoArchivePage(
           scanned: scanned.length,
           candidates: ids.length,
           archived,
+          // Slugs from before the archive renamed them: the signal stream is named by the old one.
+          archivedStreams: eligible
+            .filter(({ id }) => archived.some((row) => row.id === id))
+            .map(({ id, slug }) => ({
+              id,
+              slug,
+              organization: {
+                id: parent.organizationId,
+                streamBasinName: parent.organizationStreamBasinName,
+              },
+            })),
           complete,
         };
       },
       { isolationLevel: "ReadCommitted", timeout: 5_000, maxWait: 1_000 }
     );
+    if (result) await deleteEnvironmentSignalStreams(result.archivedStreams);
     if (result)
       logger.debug("Preview archive page completed", {
         parentId: result.parentId,

@@ -51,11 +51,20 @@ export function Toast() {
 export function useToast() {
   return useMemo(
     () => ({
-      success(message: string, options?: { title?: string; ephemeral?: boolean }) {
+      success(
+        message: string,
+        options?: { title?: string; ephemeral?: boolean; action?: ToastMessageAction }
+      ) {
         const ephemeral = options?.ephemeral ?? true;
         toast.custom(
           (t) => (
-            <ToastUI variant="success" message={message} t={t as string} title={options?.title} />
+            <ToastUI
+              variant="success"
+              message={message}
+              t={t as string}
+              title={options?.title}
+              action={options?.action}
+            />
           ),
           { duration: ephemeral ? defaultToastDuration : permanentToastDuration }
         );
@@ -116,11 +125,13 @@ export function ToastUI({
         ) : (
           <ExclamationCircleIcon className={cn("size-4 min-w-4 text-error", title && "mt-1")} />
         )}
-        <div className="flex flex-col">
-          {title && <Header2 className="pt-0">{title}</Header2>}
+        {/* min-w-0 lets the text column shrink, so long unbroken text (a long key or ID) wraps
+            inside the toast instead of overflowing it; the clamp stops it making the toast huge. */}
+        <div className="flex min-w-0 flex-col">
+          {title && <Header2 className="pt-0 wrap-anywhere">{title}</Header2>}
           <Paragraph
             variant={title ? "small/dimmed" : "small/bright"}
-            className={title ? "pb-1 pt-0.5" : ""}
+            className={cn("line-clamp-6 wrap-anywhere", title && "pb-1 pt-0.5")}
           >
             {message}
           </Paragraph>

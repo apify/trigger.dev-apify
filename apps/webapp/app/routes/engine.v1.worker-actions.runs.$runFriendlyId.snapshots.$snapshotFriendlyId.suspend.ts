@@ -13,12 +13,15 @@ export const action = createActionWorkerApiRoute(
       snapshotFriendlyId: z.string(),
     }),
     body: z.compile(WorkerApiSuspendRunRequestBody),
+    workerActionToken: "suspend",
   },
   async ({
     authenticatedWorker,
     params,
     body,
     runnerId,
+    environmentId,
+    tokenEnvironmentId,
   }): Promise<TypedResponse<WorkerApiSuspendRunResponseBody>> => {
     const { runFriendlyId, snapshotFriendlyId } = params;
 
@@ -35,12 +38,24 @@ export const action = createActionWorkerApiRoute(
     }
 
     try {
-      await authenticatedWorker.createCheckpoint({
+      const result = await authenticatedWorker.createCheckpoint({
         runFriendlyId,
         snapshotFriendlyId,
         checkpoint: body.checkpoint,
         runnerId,
+        environmentId,
+        tokenEnvironmentId,
       });
+
+      if (!result.ok) {
+        logger.warn("Suspend checkpoint discarded", {
+          runFriendlyId,
+          snapshotFriendlyId,
+          error: result.error,
+        });
+
+        return json({ ok: true, discarded: { error: result.error } });
+      }
 
       return json({ ok: true });
     } catch (error) {

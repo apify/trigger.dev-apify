@@ -1,8 +1,8 @@
 import { redirect, type ActionFunction, type LoaderFunction } from "@remix-run/node";
-import { env } from "~/env.server";
-import { authenticator } from "~/services/auth.server";
+import { logout } from "~/services/session.server";
 import { sanitizeRedirectPath } from "~/utils";
 import { isSameOriginNavigation } from "~/utils/sameOriginNavigation";
+import { loginOriginForRequest } from "~/services/adminOrigin.server";
 import { SSO_SESSION_EXPIRED_REASON } from "~/utils/ssoSession";
 
 function logoutRedirectTo(request: Request): string {
@@ -16,14 +16,14 @@ function logoutRedirectTo(request: Request): string {
 }
 
 export const action: ActionFunction = async ({ request }) => {
-  return await authenticator.logout(request, { redirectTo: logoutRedirectTo(request) });
+  return await logout(request, logoutRedirectTo(request));
 };
 
 export const loader: LoaderFunction = async ({ request }) => {
   // GET /logout is state-changing, so reject cross-site navigations.
-  if (!isSameOriginNavigation(request, env.LOGIN_ORIGIN)) {
+  if (!isSameOriginNavigation(request, loginOriginForRequest(request))) {
     throw redirect("/");
   }
 
-  return await authenticator.logout(request, { redirectTo: logoutRedirectTo(request) });
+  return await logout(request, logoutRedirectTo(request));
 };

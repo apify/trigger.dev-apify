@@ -1,7 +1,7 @@
 ---
 title: "Trigger tasks from React"
 sidebarTitle: Triggering
-description: "Trigger background tasks from React components and optionally subscribe to their progress or stream their output."
+description: "Trigger tasks from React components and optionally subscribe to their progress or stream their output."
 ---
 
 Trigger tasks directly from your React components. You can fire-and-forget, or trigger and immediately subscribe to the run's progress or streamed output.
@@ -84,8 +84,8 @@ export function MyComponent({ publicAccessToken }: { publicAccessToken: string }
     accessToken: publicAccessToken, // 👈 this is the "trigger" token
   });
 
-  //     use the handle object to preserve type-safety 👇
-  const { run, error: realtimeError } = useRealtimeRun(handle, {
+  //     pass the run ID and the task type to preserve type-safety 👇
+  const { run, error: realtimeError } = useRealtimeRun<typeof myTask>(handle?.id, {
     accessToken: handle?.publicAccessToken,
     enabled: !!handle, // Only subscribe to the run if the handle is available
   });

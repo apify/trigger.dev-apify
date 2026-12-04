@@ -6,25 +6,38 @@ import { queryScopeCeilingFor, resolveQueryScope } from "~/v3/queryScope";
 // caller could read.
 describe("the query scope ceiling", () => {
   it("caps a public access token at its own environment", () => {
-    expect(queryScopeCeilingFor("PUBLIC_JWT")).toBe("environment");
+    expect(queryScopeCeilingFor({ type: "PUBLIC_JWT" })).toBe("environment");
   });
 
   // `PUBLIC` is the deprecated `pk_*` key: browser-shipped and environment-bound, the same
   // shape of credential a public access token is. Nothing routes it here today, so this is
   // the helper refusing to hand it the organization if anything ever does.
   it("caps a public API key at its own environment", () => {
-    expect(queryScopeCeilingFor("PUBLIC")).toBe("environment");
+    expect(queryScopeCeilingFor({ type: "PUBLIC" })).toBe("environment");
   });
 
-  it("leaves the secret key uncapped", () => {
-    expect(queryScopeCeilingFor("PRIVATE")).toBe("unbounded");
+  it("gives the secret key the unbounded ceiling", () => {
+    expect(queryScopeCeilingFor({ type: "PRIVATE" })).toBe("unbounded");
+  });
+
+  it("caps run tokens despite their private auth type", () => {
+    const ceiling = queryScopeCeilingFor({ type: "PRIVATE", credentialKind: "run_token" });
+    expect(resolveQueryScope({ ceiling, requested: "organization" }).ok).toBe(false);
+    expect(resolveQueryScope({ ceiling, requested: "project" }).ok).toBe(false);
+    expect(resolveQueryScope({ ceiling, requested: "environment" }).ok).toBe(true);
+  });
+
+  it("answers additional-key project and organization queries", () => {
+    const ceiling = queryScopeCeilingFor({ type: "PRIVATE", credentialKind: "additional_api_key" });
+    expect(resolveQueryScope({ ceiling, requested: "organization" }).ok).toBe(true);
+    expect(resolveQueryScope({ ceiling, requested: "project" }).ok).toBe(true);
   });
 
   // Compile-time: the fallback is the cap, but a misspelled credential kind must still not
   // be able to name itself into the uncapped branch.
   it("takes only the credential kinds that exist", () => {
     // @ts-expect-error not an authentication type
-    expect(() => queryScopeCeilingFor("private")).not.toThrow();
+    expect(() => queryScopeCeilingFor({ type: "private" })).not.toThrow();
   });
 });
 
@@ -51,12 +64,18 @@ describe("resolveQueryScope", () => {
     });
   });
 
-  // A secret key, a PAT-exchanged session or the Query page still query at org
-  // scope: they are not environment-bound credentials.
-  it("leaves an uncapped caller's organization scope alone", () => {
-    expect(resolveQueryScope({ ceiling: "unbounded", requested: "organization" })).toEqual({
-      ok: true,
-      scope: "organization",
-    });
-  });
+  // Every API key reads its own environment, whichever environment type it belongs to:
+  // the key's type does not reach this decision.
+  it.each(["environment", "project", "organization"] as const)(
+    "runs a secret key's %s-scoped query in its own environment",
+    (requested) => {
+      for (const credentialKind of [undefined, "additional_api_key"] as const) {
+        const ceiling = queryScopeCeilingFor({ type: "PRIVATE", credentialKind });
+        expect(resolveQueryScope({ ceiling, requested })).toEqual({
+          ok: true,
+          scope: "environment",
+        });
+      }
+    }
+  );
 });

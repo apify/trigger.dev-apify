@@ -20,6 +20,8 @@ import { type PrismaClientOrTransaction } from "~/db.server";
 import { boundedIn, type Prisma } from "@trigger.dev/database";
 type RunCursorRow = { runId: string; createdAt: number };
 
+const COMPLETED_AT_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
 /**
  * Re-throws a runs-list query error, converting a ClickHouse resource-limit rejection (execution
  * time or memory) into a typed {@link RunsListQueryError} so callers can surface an actionable 4xx
@@ -431,7 +433,7 @@ export class ClickHouseRunsRepository implements IRunsRepository {
  * versions, because PREWHERE is evaluated before FINAL reconciles versions and would otherwise keep
  * a stale matching version and drop the winning one. That holds for columns that are only ever set
  * once and never change: trigger-time identity columns (task_identifier, task_version, schedule_id,
- * is_test, root_run_id, batch_id, friendly_id, queue, task_kind), append-only arrays under
+ * is_test, root_run_id, batch_id, friendly_id, queue, task_kind, buffer_key), append-only arrays under
  * `hasAny`/`hasAll` (tags, bulk_action_group_ids), `region` (set once at dequeue, `''` -> value,
  * never changes), and `error_fingerprint` (empty until a terminal error status, then fixed). Those
  * go in PREWHERE to filter (and, for tags, use the skip index) before FINAL and before materialising
@@ -472,14 +474,40 @@ function applyRunFiltersToQueryBuilder<T>(
     });
   }
 
-  if (options.from) {
-    queryBuilder.where("created_at >= fromUnixTimestamp64Milli({from: Int64})", {
-      from: options.from,
-    });
-  }
+  if (options.filterByCompletedAt) {
+    if (options.to) {
+      queryBuilder.where("created_at <= fromUnixTimestamp64Milli({to: Int64})", { to: options.to });
+    }
 
-  if (options.to) {
-    queryBuilder.where("created_at <= fromUnixTimestamp64Milli({to: Int64})", { to: options.to });
+    if (options.from && options.to) {
+      queryBuilder.where("created_at >= fromUnixTimestamp64Milli({createdFrom: Int64})", {
+        createdFrom: options.from - COMPLETED_AT_LOOKBACK_MS,
+      });
+      queryBuilder.where(
+        "((completed_at >= fromUnixTimestamp64Milli({from: Int64}) AND completed_at <= fromUnixTimestamp64Milli({to: Int64})) OR (completed_at IS NULL AND created_at >= fromUnixTimestamp64Milli({from: Int64})))",
+        { from: options.from, to: options.to }
+      );
+    } else if (options.from) {
+      queryBuilder.where(
+        "(completed_at >= fromUnixTimestamp64Milli({from: Int64}) OR (completed_at IS NULL AND created_at >= fromUnixTimestamp64Milli({from: Int64})))",
+        { from: options.from }
+      );
+    } else if (options.to) {
+      queryBuilder.where(
+        "(completed_at <= fromUnixTimestamp64Milli({to: Int64}) OR completed_at IS NULL)",
+        { to: options.to }
+      );
+    }
+  } else {
+    if (options.from) {
+      queryBuilder.where("created_at >= fromUnixTimestamp64Milli({from: Int64})", {
+        from: options.from,
+      });
+    }
+
+    if (options.to) {
+      queryBuilder.where("created_at <= fromUnixTimestamp64Milli({to: Int64})", { to: options.to });
+    }
   }
 
   if (options.tasks && options.tasks.length > 0) {
@@ -527,6 +555,10 @@ function applyRunFiltersToQueryBuilder<T>(
     queryBuilder.prewhere("friendly_id IN {runIds: Array(String)}", {
       runIds: options.runId.map((runId) => RunId.toFriendlyId(runId)),
     });
+  }
+
+  if (options.bufferKey) {
+    queryBuilder.prewhere("buffer_key = {bufferKey: String}", { bufferKey: options.bufferKey });
   }
 
   if (options.queues && options.queues.length > 0) {

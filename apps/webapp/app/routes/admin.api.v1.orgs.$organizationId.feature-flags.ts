@@ -1,3 +1,4 @@
+import { withAdminApi } from "~/services/adminApi.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/server-runtime";
 import { json } from "@remix-run/server-runtime";
 import type { Prisma } from "@trigger.dev/database";
@@ -6,15 +7,26 @@ import { env } from "~/env.server";
 import { prisma } from "~/db.server";
 import { requireAdminApiRequest } from "~/services/personalAccessToken.server";
 import { controlPlaneResolver } from "~/v3/runOpsMigration/controlPlaneResolver.server";
-import { selectMintBaselineSource, stampMintKindFlip } from "~/v3/runOpsMigration/mintFlipGrace";
-import { validatePartialFeatureFlags } from "~/v3/featureFlags";
-import { flags as getGlobalFlags } from "~/v3/featureFlags.server";
+import {
+  selectMintBaselineSource,
+  stampBooleanFlagGroups,
+  stampMintKindFlip,
+  StoreFlagChangeRefusedError,
+  storeFlagChangeRefusal,
+  withoutBooleanFlagStamps,
+} from "~/v3/runOpsMigration/mintFlipGrace";
+import {
+  isPlainFlagObject,
+  parseStoredOrgFlags,
+  validatePartialFeatureFlags,
+} from "~/v3/featureFlags";
+import { flags as getGlobalFlags, gracedFlagGraceMs } from "~/v3/featureFlags.server";
 
 const ParamsSchema = z.object({
   organizationId: z.string(),
 });
 
-export async function loader({ request, params }: LoaderFunctionArgs) {
+async function handleLoader({ request, params }: LoaderFunctionArgs) {
   await requireAdminApiRequest(request);
 
   const { organizationId } = ParamsSchema.parse(params);
@@ -34,11 +46,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     return json({ error: "Organization not found" }, { status: 404 });
   }
 
-  const flagsResult = organization.featureFlags
-    ? validatePartialFeatureFlags(organization.featureFlags as Record<string, unknown>)
-    : { success: false as const };
-
-  const featureFlags = flagsResult.success ? flagsResult.data : {};
+  const featureFlags = parseStoredOrgFlags(organization.featureFlags).valid;
 
   return json({
     organizationId: organization.id,
@@ -47,7 +55,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   });
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
+async function handleAction({ request, params }: ActionFunctionArgs) {
   await requireAdminApiRequest(request);
 
   const { organizationId } = ParamsSchema.parse(params);
@@ -72,7 +80,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       runOpsMintKindPrev: _ignoredPrev,
       runOpsMintKindFlippedAt: _ignoredFlippedAt,
       ...requestedFlags
-    } = validationResult.data;
+    } = withoutBooleanFlagStamps(validationResult.data);
 
     // Seed the flip baseline from the current GLOBAL mint flags so an org's FIRST per-org override
     // is graced from the currently-effective global kind, not the hardcoded default "cuid".
@@ -89,16 +97,15 @@ export async function action({ request, params }: ActionFunctionArgs) {
       }
 
       const existingRaw = rows[0].featureFlags as Record<string, unknown> | null;
-      const existingResult = existingRaw
-        ? validatePartialFeatureFlags(existingRaw)
-        : ({ success: false } as const);
-      const existingData = existingResult.success ? existingResult.data : {};
+      // Merge onto the raw object: keys this release doesn't know, or values that no longer
+      // validate, belong to the org and must survive an unrelated write.
+      const existingData = isPlainFlagObject(existingRaw) ? existingRaw : {};
 
       // Stamp the flip from the control-plane DB clock so the grace-window cutover is anchored to
       // one authoritative time source, not whichever webapp process handled this request.
       const [{ now: controlPlaneNow }] = await tx.$queryRaw<{ now: Date }[]>`SELECT now() AS now`;
 
-      const mergedFlags = stampMintKindFlip(
+      const mintStamped = stampMintKindFlip(
         selectMintBaselineSource(existingRaw, globalFlags),
         {
           ...existingData,
@@ -107,6 +114,22 @@ export async function action({ request, params }: ActionFunctionArgs) {
         controlPlaneNow.getTime(),
         env.RUN_OPS_MINT_FLIP_GRACE_MS
       );
+      const mergedFlags = stampBooleanFlagGroups(
+        existingRaw,
+        globalFlags,
+        mintStamped,
+        controlPlaneNow.getTime(),
+        gracedFlagGraceMs,
+        { replace: false }
+      );
+      const refusal = storeFlagChangeRefusal(
+        existingRaw,
+        mergedFlags,
+        globalFlags,
+        controlPlaneNow.getTime(),
+        gracedFlagGraceMs
+      );
+      if (refusal) throw refusal;
 
       return tx.organization.update({
         where: {
@@ -130,17 +153,16 @@ export async function action({ request, params }: ActionFunctionArgs) {
     // Org feature flags are embedded in every env of the org; drop all its cached env rows.
     controlPlaneResolver.invalidateOrganization(organizationId);
 
-    const updatedFlagsResult = updatedOrganization.featureFlags
-      ? validatePartialFeatureFlags(updatedOrganization.featureFlags as Record<string, unknown>)
-      : { success: false as const };
-
     return json({
       success: true,
       organizationId: updatedOrganization.id,
       organizationSlug: updatedOrganization.slug,
-      featureFlags: updatedFlagsResult.success ? updatedFlagsResult.data : {},
+      featureFlags: parseStoredOrgFlags(updatedOrganization.featureFlags).valid,
     });
   } catch (error) {
+    if (error instanceof StoreFlagChangeRefusedError) {
+      return json(error.body, { status: 409 });
+    }
     return json(
       {
         error: error instanceof Error ? error.message : String(error),
@@ -149,3 +171,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
     );
   }
 }
+
+export const loader = withAdminApi(handleLoader);
+export const action = withAdminApi(handleAction);

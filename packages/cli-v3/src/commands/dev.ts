@@ -18,6 +18,7 @@ import { loadConfig, watchConfig } from "../config.js";
 import type { DevSessionInstance } from "../dev/devSession.js";
 import { startDevSession } from "../dev/devSession.js";
 import { createLockFile } from "../dev/lock.js";
+import { isAgent } from "../utilities/agent.js";
 import { chalkError } from "../utilities/cliOutput.js";
 import {
   readConfigHasSeenMCPInstallPrompt,
@@ -31,7 +32,7 @@ import {
   fetchPlatformNotification,
 } from "../utilities/platformNotifications.js";
 import { runtimeChecks } from "../utilities/runtimeCheck.js";
-import type { LoginResultOk } from "../utilities/session.js";
+import { authenticateFromEnv, type ProjectAuthorization } from "../utilities/projectAuth.js";
 import { getProjectClient } from "../utilities/session.js";
 import { spinner } from "../utilities/windows.js";
 import { verifyDirectory } from "./deploy.js";
@@ -157,8 +158,9 @@ export function configureDevCommand(program: Command) {
 async function devCommand(options: DevCommandOptions) {
   runtimeChecks();
 
-  // Only show these install prompts if the user is in a terminal (not in a Coding Agent)
-  if (process.stdout.isTTY) {
+  // Only show these install prompts to a person. Some coding agents (e.g. Cursor) run commands
+  // in a real terminal, so a TTY alone doesn't mean someone is there to answer them.
+  if (process.stdout.isTTY && !isAgent) {
     const skipMCPInstall = typeof options.skipMCPInstall === "boolean" && options.skipMCPInstall;
 
     if (!skipMCPInstall) {
@@ -178,11 +180,15 @@ async function devCommand(options: DevCommandOptions) {
           log.step("Welcome to the Trigger.dev MCP server install wizard 🧙");
 
           const [installError] = await tryCatch(
-            installMcpServer({
-              yolo: false,
-              tag: VERSION as string,
-              logLevel: options.logLevel,
-            })
+            installMcpServer(
+              { yolo: false, tag: VERSION as string, logLevel: options.logLevel },
+              {
+                source: "dev",
+                skipTelemetry: options.skipTelemetry,
+                profile: options.profile,
+                apiUrl: options.apiUrl,
+              }
+            )
           );
 
           if (installError) {
@@ -200,11 +206,11 @@ async function devCommand(options: DevCommandOptions) {
     }
   }
 
-  const authorization = await login({
-    embedded: true,
+  const authorization = await authenticateFromEnv({
     silent: true,
-    defaultApiUrl: options.apiUrl,
+    apiUrl: options.apiUrl,
     profile: options.profile,
+    login,
   });
 
   if (!authorization.ok) {
@@ -236,7 +242,7 @@ async function devCommand(options: DevCommandOptions) {
 }
 
 type StartDevOptions = DevCommandOptions & {
-  login: LoginResultOk;
+  login: ProjectAuthorization;
   cwd: string;
 };
 
@@ -253,12 +259,14 @@ async function startDev(options: StartDevOptions) {
 
     const apiClient = new CliApiClient(options.login.auth.apiUrl, options.login.auth.accessToken);
 
-    const notificationPromise = options.skipPlatformNotifications
-      ? undefined
-      : fetchPlatformNotification({
-          apiClient,
-          projectRef: options.projectRef,
-        });
+    // Platform notifications are per user, so an environment API key can't fetch them.
+    const notificationPromise =
+      options.skipPlatformNotifications || options.login.auth.tokenType === "apiKey"
+        ? undefined
+        : fetchPlatformNotification({
+            apiClient,
+            projectRef: options.projectRef,
+          });
 
     await printStandloneInitialBanner(true, options.profile);
 
@@ -398,10 +406,11 @@ async function archiveDevBranchCommand(dir: string, options: DevArchiveCommandOp
 
   verifyDirectory(dir, projectPath);
 
-  const authorization = await login({
-    embedded: true,
-    defaultApiUrl: options.apiUrl,
+  const authorization = await authenticateFromEnv({
+    silent: false,
+    apiUrl: options.apiUrl,
     profile: options.profile,
+    login,
   });
 
   if (!authorization.ok) {
@@ -437,21 +446,22 @@ async function archiveDevBranchCommand(dir: string, options: DevArchiveCommandOp
   const $buildSpinner = spinner();
   $buildSpinner.start(`Archiving "${branch}"`);
   const result = await archiveDevBranch(authorization, branch, resolvedConfig.project);
-  $buildSpinner.stop(
-    result ? `Successfully archived "${branch}"` : `Failed to archive "${branch}".`
-  );
-  return result;
+
+  if (!result.success) {
+    $buildSpinner.stop(`Failed to archive "${branch}".`);
+    throw new Error(result.error);
+  }
+
+  $buildSpinner.stop(`Successfully archived "${branch}"`);
+  return true;
 }
 
-async function archiveDevBranch(authorization: LoginResultOk, branch: string, project: string) {
+async function archiveDevBranch(
+  authorization: ProjectAuthorization,
+  branch: string,
+  project: string
+) {
   const apiClient = new CliApiClient(authorization.auth.apiUrl, authorization.auth.accessToken);
 
-  const result = await apiClient.archiveBranch(project, "development", branch);
-
-  if (result.success) {
-    return true;
-  } else {
-    logger.error(result.error);
-    return false;
-  }
+  return apiClient.archiveBranch(project, "development", branch);
 }

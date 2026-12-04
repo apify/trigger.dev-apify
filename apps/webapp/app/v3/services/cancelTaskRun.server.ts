@@ -16,6 +16,11 @@ export type CancelTaskRunServiceOptions = {
 type CancelTaskRunServiceResult = {
   id: string;
   alreadyFinished: boolean;
+  /**
+   * The run was executing, so the cancel only asked its worker to stop: the attempt is still
+   * running until the worker reports it, and the run's execution reaches FINISHED after that.
+   */
+  pendingCancel?: boolean;
 };
 
 export type CancelableTaskRun = Pick<
@@ -44,6 +49,7 @@ export class CancelTaskRunService extends BaseService {
     // DB row directly. Never throw here: the cancel route returns 500 on any throw.
     if (!isCancellableRunStatus(taskRun.status)) {
       if (options?.bulkActionId) {
+        // runops-exception(legacy-teardown): cancel of a historical engine V1 run, on the legacy database
         await runOpsLegacyPrismaClient.taskRun.update({
           where: { id: taskRun.id },
           data: { bulkActionGroupIds: { push: options.bulkActionId } },
@@ -52,6 +58,7 @@ export class CancelTaskRunService extends BaseService {
       return { id: taskRun.id, alreadyFinished: true };
     }
 
+    // runops-exception(legacy-teardown): cancel of a historical engine V1 run, on the legacy database
     await runOpsLegacyPrismaClient.taskRun.update({
       where: { id: taskRun.id },
       data: {
@@ -80,6 +87,8 @@ export class CancelTaskRunService extends BaseService {
     return {
       id: result.run.id,
       alreadyFinished: result.alreadyFinished,
+      pendingCancel:
+        !result.alreadyFinished && result.snapshot?.executionStatus === "PENDING_CANCEL",
     };
   }
 }

@@ -19,6 +19,96 @@ import {
   createSnapshotRolloutResolver,
   type SnapshotRolloutFlags,
 } from "./snapshotStoreRollout.server";
+import { createOrganizationFlagsReader } from "./organizationFlags.server";
+
+function countOrganizationReads<T extends { $extends: (...args: any[]) => any }>(prisma: T) {
+  const counter = { reads: 0 };
+  const observed = prisma.$extends({
+    query: {
+      organization: {
+        async findFirst({ args, query }: { args: unknown; query: (args: unknown) => unknown }) {
+          counter.reads++;
+          return query(args);
+        },
+      },
+    },
+  });
+  return { counter, observed };
+}
+
+postgresTest(
+  "snapshotStoreMode org lookups are cached per organization for the TTL",
+  async ({ prisma }) => {
+    const org = await prisma.organization.create({
+      data: {
+        title: "Snapshot dial cache",
+        slug: "snapshot-dial-cache",
+        featureFlags: { snapshotStoreMode: "redis-only" },
+      },
+    });
+    const { counter, observed } = countOrganizationReads(prisma);
+
+    // Two hits within the TTL make one DB call, even after the org row changes.
+    const cached = createSnapshotRolloutResolver(
+      () => undefined,
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 200, maxEntries: 10 })
+    );
+    expect(await cached.resolveDial(org.id)).toBe("redis-only");
+    await prisma.organization.update({
+      where: { id: org.id },
+      data: { featureFlags: { snapshotStoreMode: "dual-write" } },
+    });
+    expect(await cached.resolveDial(org.id)).toBe("redis-only");
+    expect(counter.reads).toBe(1);
+
+    // After the TTL the lookup runs again and sees the new value.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(await cached.resolveDial(org.id)).toBe("dual-write");
+    expect(counter.reads).toBe(2);
+
+    // An absent override is cached too.
+    await prisma.organization.update({
+      where: { id: org.id },
+      data: { featureFlags: Prisma.DbNull },
+    });
+    const absent = createSnapshotRolloutResolver(
+      () => ({ snapshotStoreMode: "redis-read" }),
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 200, maxEntries: 10 })
+    );
+    counter.reads = 0;
+    expect(await absent.resolveDial(org.id)).toBe("redis-read");
+    expect(await absent.resolveDial(org.id)).toBe("redis-read");
+    expect(counter.reads).toBe(1);
+
+    // Supplied organization flags bypass the cache and are never stored in it.
+    const supplied = createSnapshotRolloutResolver(
+      () => undefined,
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 200, maxEntries: 10 })
+    );
+    counter.reads = 0;
+    expect(await supplied.resolveDial(org.id, { snapshotStoreMode: "redis-only" })).toBe(
+      "redis-only"
+    );
+    expect(counter.reads).toBe(0);
+    expect(await supplied.resolveDial(org.id)).toBe("off");
+    expect(counter.reads).toBe(1);
+    expect(await supplied.resolveDial(org.id, { snapshotStoreMode: "dual-write" })).toBe(
+      "dual-write"
+    );
+    expect(await supplied.resolveDial(org.id)).toBe("off");
+    expect(counter.reads).toBe(1);
+
+    // TTL 0 disables caching: every read makes a DB call.
+    const uncached = createSnapshotRolloutResolver(
+      () => undefined,
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 0, maxEntries: 10 })
+    );
+    counter.reads = 0;
+    await uncached.resolveDial(org.id);
+    await uncached.resolveDial(org.id);
+    expect(counter.reads).toBe(2);
+  }
+);
 
 postgresTest(
   "snapshotStoreMode uses loaded org flags or one lookup, then the global default",
@@ -38,7 +128,10 @@ postgresTest(
       },
     });
     let published: SnapshotRolloutFlags | undefined;
-    const rollout = createSnapshotRolloutResolver(() => published, observed);
+    const rollout = createSnapshotRolloutResolver(
+      () => published,
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 0, maxEntries: 1 })
+    );
     expect(await rollout.resolveDial(org.id)).toBe("off");
 
     for (const mode of ["off", "dual-write", "redis-read", "redis-only"] as const) {
@@ -87,7 +180,10 @@ containerTest(
         },
       },
     });
-    const rollout = createSnapshotRolloutResolver(() => published, observed);
+    const rollout = createSnapshotRolloutResolver(
+      () => published,
+      createOrganizationFlagsReader({ prisma: observed, ttlMs: 0, maxEntries: 1 })
+    );
     const postgres = new PostgresRunStore({ prisma, readOnlyPrisma: prisma });
     const redis = new RedisSnapshotStore({ redisOptions, completedTtlMs: 60_000 });
     const readSources: string[] = [];

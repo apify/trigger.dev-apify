@@ -34,6 +34,12 @@ export interface LogicalReplicationClientOptions {
    */
   additionalTables?: string[];
   /**
+   * Re-add `table` on start when an existing publication is missing it, instead of reporting the
+   * publication as misconfigured. Dropping and recreating a table (e.g. to change its partition key)
+   * removes it from every publication.
+   */
+  readdMainTable?: boolean;
+  /**
    * The name of the replication slot to use.
    */
   slotName: string;
@@ -84,6 +90,13 @@ export interface LogicalReplicationClientOptions {
    * `shutdown()` (not `stop()`) for intentional shutdown.
    */
   resubscribeOnFailure?: boolean;
+  /**
+   * When on, `shutdown()` also ends a subscribe that has not started streaming (it is connecting,
+   * creating the publication or slot, or starting replication), which `stop()` leaves running: it
+   * closes that attempt's connection and releases its timers and leader lock before it resolves.
+   * Off by default.
+   */
+  endAttemptOnShutdown?: boolean;
   /** Base delay for the resubscribe backoff (default: 1000ms). */
   resubscribeMinDelayMs?: number;
   /** Max delay for the resubscribe backoff (default: 30000ms). */
@@ -291,7 +304,31 @@ export class LogicalReplicationClient {
    */
   public async shutdown(): Promise<this> {
     this._intentionalStop = true;
-    return this.stop();
+    if (!this.options.endAttemptOnShutdown) return this.stop();
+
+    await this.stop();
+    await this.#endAttempt();
+    return this;
+  }
+
+  /**
+   * Ends a subscribe attempt that stop() left running. Its pg listeners go and pg's end runs before
+   * the socket is destroyed, so the lost socket raises no error; it is destroyed because a graceful
+   * end waits for a peer that may never answer. The newer epoch stands down a start-replication
+   * failure from that attempt. A subscribe() still connecting never settles: pg drops the connect.
+   */
+  async #endAttempt(): Promise<void> {
+    this.subscribeEpoch += 1;
+    // @ts-ignore pg does not type the client's connection
+    const socket: { destroy(): void } | undefined = this.client?.connection?.stream;
+    const cleanedUp = this.#cleanupAttempt();
+    socket?.destroy();
+    await cleanedUp;
+  }
+
+  /** With endAttemptOnShutdown, a shutdown or newer subscribe owns the client and lock now. */
+  #isStaleAttempt(attemptEpoch: number): boolean {
+    return this.options.endAttemptOnShutdown === true && attemptEpoch !== this.subscribeEpoch;
   }
 
   /**
@@ -456,6 +493,8 @@ export class LogicalReplicationClient {
     // 1. Leader election
     const leaderLockAcquired = await this.#acquireLeaderLock();
 
+    if (this.#isStaleAttempt(attemptEpoch)) return this;
+
     if (this._intentionalStop) {
       await this.#cleanupAttempt();
       return this;
@@ -496,12 +535,16 @@ export class LogicalReplicationClient {
       // @ts-ignore
       this.connection = this.client.connection;
 
+      if (this.#isStaleAttempt(attemptEpoch)) return this;
+
       if (this._intentionalStop) {
         await this.#cleanupAttempt();
         return this;
       }
 
       const publicationCreated = await this.#createPublication();
+
+      if (this.#isStaleAttempt(attemptEpoch)) return this;
 
       if (!publicationCreated) {
         await this.#cleanupAttempt();
@@ -518,6 +561,8 @@ export class LogicalReplicationClient {
       });
 
       const slotCreated = await this.#createSlot();
+
+      if (this.#isStaleAttempt(attemptEpoch)) return this;
 
       if (!slotCreated) {
         await this.#cleanupAttempt();
@@ -643,6 +688,8 @@ export class LogicalReplicationClient {
         this.#scheduleResubscribe("start-replication-failed");
       });
     } catch (error) {
+      if (this.#isStaleAttempt(attemptEpoch)) return this;
+
       this.logger.error("Subscribe failed after leader election", {
         name: this.options.name,
         table: this.options.table,
@@ -668,7 +715,7 @@ export class LogicalReplicationClient {
     const publicationExists = await this.#doesPublicationExist();
 
     if (publicationExists) {
-      const addError = await this.#addMissingAdditionalTables();
+      const addError = await this.#addMissingTables();
       if (addError) {
         this.events.emit("error", addError);
         return false;
@@ -743,15 +790,19 @@ export class LogicalReplicationClient {
     return [this.options.table, ...(this.options.additionalTables ?? [])];
   }
 
-  async #addMissingAdditionalTables(): Promise<Error | null> {
-    if (!this.client || !this.options.additionalTables?.length) return null;
+  async #addMissingTables(): Promise<Error | null> {
+    const tables = [
+      ...(this.options.readdMainTable ? [this.options.table] : []),
+      ...(this.options.additionalTables ?? []),
+    ];
+    if (!this.client || tables.length === 0) return null;
 
     const res = await this.client.query(
       `SELECT tablename FROM pg_publication_tables WHERE pubname = '${this.options.publicationName}' AND schemaname = 'public';`
     );
     const published = new Set(res.rows.map((row) => row.tablename as string));
 
-    for (const table of this.options.additionalTables) {
+    for (const table of tables) {
       if (published.has(table)) continue;
       const [alterError] = await tryCatch(
         this.client.query(

@@ -13,6 +13,11 @@ import NextjsTroubleshootingButtonSyntax from "/snippets/nextjs-button-syntax.md
 import SupabaseDocsCards from "/snippets/supabase-docs-cards.mdx";
 import SupabaseAuthInfo from "/snippets/supabase-auth-info.mdx";
 
+<Note>
+  Trigger.dev has built-in webhook endpoints that verify and route events for you. See
+  [Webhooks](/webhooks/overview), including a [Supabase provider](/webhooks/providers/supabase) for database webhooks. This guide is for when you want to handle webhooks in your own app and trigger tasks yourself.
+</Note>
+
 ## Overview
 
 Supabase and Trigger.dev can be used together to create powerful workflows triggered by real-time changes in your database tables:
@@ -283,7 +288,7 @@ If you are modifying this example and using popular FFmpeg libraries like `fluen
 
 You will need to add your `DEEPGRAM_SECRET_KEY`, `SUPABASE_PROJECT_URL` and `SUPABASE_SERVICE_ROLE_KEY` as environment variables in your Trigger.dev project. This can be done in the 'Environment Variables' page in your project dashboard.
 
-![Adding environment variables](/images/environment-variables-page.jpg)
+<DashboardFigure name="environment-variables" highlight="add-new" />
 
 ### Deploying your task
 

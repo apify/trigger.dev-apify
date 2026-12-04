@@ -1,6 +1,15 @@
 import type { UIMessage, UIMessageChunk } from "ai";
-import { resourceCatalog, sessionStreams } from "@trigger.dev/core/v3";
-import type { LocalsKey, SessionChannelIO, TranscriptSnapshotV2 } from "@trigger.dev/core/v3";
+import {
+  resourceCatalog,
+  sessionStreams,
+  SKEW_PROTECTION_THRESHOLD_SIGNAL,
+} from "@trigger.dev/core/v3";
+import type {
+  LocalsKey,
+  SessionChannelIO,
+  SkewProtectionThresholdSignalPayload,
+  TranscriptSnapshotV2,
+} from "@trigger.dev/core/v3";
 import { runInMockTaskContext, type MockTaskContextOptions } from "@trigger.dev/core/v3/test";
 import {
   __setSessionCloseImplForTests,
@@ -10,12 +19,18 @@ import {
 import {
   __resetChatInputRouterForTests,
   __setReadChatSnapshotImplForTests,
+  __waitForChannelEgressForTests,
+  __waitForPostTurnHooksForTests,
   __setReplaySessionInTailImplForTests,
   __setReplaySessionOutTailImplForTests,
   __setWriteChatSnapshotImplForTests,
   type ChatSnapshotV1,
 } from "../ai.js";
-import { createTestSessionHandle, type TestSessionOutState } from "./test-session-handle.js";
+import {
+  createTestSessionHandle,
+  type TestOutRecord,
+  type TestSessionOutState,
+} from "./test-session-handle.js";
 import { reduceUIMessageChunks } from "../uiMessageChunks.js";
 
 /** Pre-seed locals before the agent's `run()` starts. */
@@ -40,6 +55,24 @@ type ChatWirePayload = {
   messageId?: string;
   metadata?: unknown;
   action?: unknown;
+  /** Origin of an `"action"` trigger; `"webhook"` actions carry a fixed envelope and bypass `actionSchema`. */
+  actionSource?: "client" | "webhook" | "channel";
+  /**
+   * A channel-delivered turn (Slack or any `chat.channels.*` connector). Carries
+   * the raw verified provider event; the run resolves the connector by
+   * `connectorId` from `chat.agent({ channels })` and applies its `inbound()`
+   * mapper to produce the turn's message. Present instead of `message`.
+   */
+  channelEvent?: {
+    connectorId: string;
+    event: unknown;
+    source: string;
+    headers: Record<string, string>;
+    /** The delivery's id (`whd_...`): new on a replay, the same across retries of one delivery. */
+    deliveryId: string;
+    /** The provider's id for the delivery, the same across replays. */
+    externalDeliveryId?: string;
+  };
   continuation?: boolean;
   previousRunId?: string;
   idleTimeoutInSeconds?: number;
@@ -52,6 +85,23 @@ type ChatAgentHandle = { id: string };
 /**
  * Options for `mockChatAgent`.
  */
+/**
+ * A channel delivery to seed on the `session.in` tail for the next boot's replay, alongside browser
+ * messages, so a test can check that recovery dispatches both kinds in the order they arrived.
+ */
+export type SeededChannelDelivery = {
+  channelEvent: {
+    event: unknown;
+    connectorId?: string;
+    source?: string;
+    headers?: Record<string, string>;
+    deliveryId?: string;
+  };
+};
+
+/** A `stop` record to seed on the `session.in` tail, as a browser's stop button writes it. */
+export type SeededStop = { stop: true; message?: string };
+
 export type MockChatAgentOptions = {
   /** The chat session id passed into every wire payload. Defaults to `"test-chat"`. */
   chatId?: string;
@@ -142,6 +192,23 @@ export type MockChatAgentOptions = {
    * ```
    */
   setupLocals?: SetupLocals;
+  /**
+   * Milliseconds each `.out` append takes to be acknowledged, to model a
+   * network round trip to the stream. Applies to control records, one-shot
+   * appends and the first chunk of each piped stream. Defaults to 0.
+   */
+  outAppendLatencyMs?: number;
+  /**
+   * Milliseconds each piped `.out` chunk lingers before it is acknowledged,
+   * modelling the writer's batching so a direct append (a control record) made
+   * while a step is streaming can land ahead of that step's tail. Defaults to 0.
+   */
+  outPipeLingerMs?: number;
+  /**
+   * Write no turn-start or turn-join records, as an agent on an older SDK version
+   * would, to test a reader against it.
+   */
+  omitTurnMarkers?: boolean;
 };
 
 /**
@@ -192,6 +259,21 @@ export type MockChatAgentHarness = {
   sendAction(action: unknown): Promise<MockChatAgentTurn>;
 
   /**
+   * Deliver a `chat.event` webhook action: the `{ type, event, source, headers, deliveryId, externalDeliveryId }`
+   * envelope the hosted ingress appends to `session.in` with `actionSource: "webhook"`, so it
+   * bypasses `actionSchema` and reaches `onAction` typed by the listed events. Waits for the
+   * turn-complete the action (or the turn it becomes via `chat.turn()`) writes.
+   */
+  sendWebhookAction(args: {
+    type: string;
+    event: unknown;
+    source?: string;
+    headers?: Record<string, string>;
+    deliveryId?: string;
+    externalDeliveryId?: string;
+  }): Promise<MockChatAgentTurn>;
+
+  /**
    * Deliver a message mid-turn without waiting for it, the way the browser's
    * steering path does. With a `pendingMessages` config the agent routes it into
    * the steering queue for injection at the next step boundary; without one it
@@ -202,8 +284,66 @@ export type MockChatAgentHarness = {
    */
   sendPendingMessage(message: UIMessage): Promise<void>;
 
+  /**
+   * Deliver a channel event mid-turn without waiting for it, the way a Slack message lands while
+   * the agent is answering. With a `pendingMessages` config it can be steered into the running
+   * turn; otherwise, or when `shouldInject` declines, it runs as the next turn.
+   */
+  sendPendingChannelEvent(args: {
+    event: unknown;
+    connectorId?: string;
+    source?: string;
+    deliveryId?: string;
+  }): Promise<void>;
+
+  /**
+   * Deliver a verified channel event (Slack or any `chat.channels.*`
+   * connector) and wait for the next turn-complete. Mirrors what the hosted
+   * webhook ingress appends to `session.in`: a `submit-message` wire payload
+   * carrying `channelEvent` instead of `message`. The run resolves the
+   * connector by `connectorId`, maps the event with its `inbound()`, runs the
+   * turn, and posts the reply back through the connector's `send()`.
+   *
+   * `connectorId` defaults to `DEFAULT_TEST_CONNECTOR_ID`, which is also the id
+   * `recordingChannelConnector()` uses when you don't set one, so the common
+   * single-connector case lines up. Pass it explicitly for a connector with a
+   * custom id or for multi-connector agents.
+   */
+  sendChannelEvent(args: {
+    event: unknown;
+    connectorId?: string;
+    source?: string;
+    headers?: Record<string, string>;
+    deliveryId?: string;
+    externalDeliveryId?: string;
+  }): Promise<MockChatAgentTurn>;
+
+  /**
+   * Deliver a channel event without waiting for a turn. Mirrors an event that
+   * the run may not turn into a turn: a filtered or deduped delivery, or a
+   * stale interaction callback that is dropped (matches no pending tool call).
+   * Resolves once the run has had a chance to process and possibly drop it.
+   */
+  deliverChannelEvent(args: {
+    event: unknown;
+    connectorId?: string;
+    source?: string;
+    headers?: Record<string, string>;
+    deliveryId?: string;
+    externalDeliveryId?: string;
+  }): Promise<void>;
+
   /** Fire a stop signal. Does not wait for the turn — the task keeps running. */
   sendStop(message?: string): Promise<void>;
+
+  /**
+   * Send the `trigger.skew-protection-threshold` signal the server sends when the environment's
+   * skew protection thresholds change. An agent with `versionSkew: "follow-mid-turn"` whose own
+   * version (set it with `taskContext.ctx.run.version`) is below the threshold for its task hands
+   * its running turn over at the next step boundary; `{}` clears it. Without `midTurnTasks` the
+   * payload lists the run's task (`ctx.task.id`), as a current deployment on the same SDK would. Does not wait.
+   */
+  sendSkewProtectionThresholdSignal(payload: SkewProtectionThresholdSignalPayload): Promise<void>;
 
   /**
    * Dispatch a `handover` signal — the agent picks up partial assistant
@@ -263,6 +403,13 @@ export type MockChatAgentHarness = {
   seedSessionOutPartial(partial: UIMessage | undefined): void;
 
   /**
+   * Mark the seeded partial as a reply the previous run handed over after
+   * `steps` finished steps (a `turn-handover` record ends the replay), so the
+   * next boot continues it. Pass `undefined` to clear.
+   */
+  seedSessionOutHandover(steps: number | undefined, answeredId?: string): void;
+
+  /**
    * Pre-seed user messages on the `session.in` tail for the next boot's
    * replay. Each message is paired with a synthetic seq_num (`i + 1`).
    * Used to simulate in-flight users the dead predecessor was supposed
@@ -270,7 +417,7 @@ export type MockChatAgentHarness = {
    *
    * Effective on the next run boot only.
    */
-  seedSessionInTail(messages: UIMessage[]): void;
+  seedSessionInTail(entries: Array<UIMessage | SeededChannelDelivery | SeededStop>): void;
 
   /**
    * Append a `trigger: "close"` record to `session.in` — what the server does
@@ -305,7 +452,20 @@ export type MockChatAgentHarness = {
    * answered twice, so a seq_num already handed to `seedSessionInTail`
    * (`i + 1`) is the interesting argument.
    */
-  deliverSessionInAtSeq(message: UIMessage, seqNum: number): Promise<void>;
+  deliverSessionInAtSeq(message: UIMessage | SeededStop, seqNum: number): Promise<void>;
+
+  /**
+   * Put an input record on `session.in` at an explicit seq_num (a message, an
+   * action, a stop), the way the server does for an append from any client. It
+   * returns without waiting for a turn, so a test drives several in flight.
+   */
+  deliverInput(chunk: unknown, seqNum: number): Promise<void>;
+
+  /** `.out` as a reader sees it: every record with its seq and headers. */
+  readonly outRecords: ReadonlyArray<TestOutRecord>;
+
+  /** Called for each record written to `.out`, after it is in {@link outRecords}. */
+  onOutRecord(listener: (record: TestOutRecord) => void): () => void;
 
   /**
    * The most recently written snapshot, or `undefined` if no snapshot
@@ -328,7 +488,69 @@ export type MockChatAgentHarness = {
   readonly allRawChunks: unknown[];
 };
 
-const CONTROL_CHUNK_TYPES = new Set(["trigger:turn-complete", "trigger:upgrade-required"]);
+/**
+ * Default `connectorId` used by {@link MockChatAgentHarness.sendChannelEvent}
+ * when the caller omits it. Matches the default `id` of
+ * {@link recordingChannelConnector}, so a single-connector agent needs no
+ * explicit id on either side.
+ */
+export const DEFAULT_TEST_CONNECTOR_ID = "test-channel";
+
+/**
+ * Wait for a per-chat latch the run loop settles once the work it does AFTER writing
+ * `trigger:turn-complete` (which unblocks the harness's turn-complete latch) has finished.
+ * Awaiting a latch, rather than draining timers, makes what that work records deterministic for
+ * any latency. A latch that never settles is a runtime bug, so it fails loudly.
+ *
+ * `runEnded` is the run's own promise: a run that ends (or throws) with a latch still open will
+ * never settle it, so the wait stops there and the run's error, if any, is what the caller sees.
+ */
+async function settleLatch(
+  what: string,
+  chatId: string,
+  wait: Promise<"settled" | "run-ended" | undefined>,
+  runEnded: Promise<void>
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${what} for ${chatId} did not settle within 10s`)),
+      10_000
+    );
+  });
+  try {
+    const reason = await Promise.race([wait, runEnded, timeout]);
+    // A run that ends settles its latches on the way out, which can beat its own rejection to
+    // this race. Its latch says so, and the run's own promise then carries the outcome: its
+    // rejection, or normal completion. Still bounded by the timeout, in case the run hangs on
+    // its way out after settling.
+    if (reason === "run-ended") await Promise.race([runEnded, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A channel turn's final `send()` and done/error reactions. */
+const settlePostTurnChannelEgress = (chatId: string, runEnded: Promise<void>) =>
+  settleLatch("channel egress", chatId, __waitForChannelEgressForTests(chatId), runEnded);
+
+/** `onTurnComplete` and the turn-complete transcript save. */
+const settlePostTurnHooks = (chatId: string, runEnded: Promise<void>) =>
+  settleLatch("post-turn hooks", chatId, __waitForPostTurnHooksForTests(chatId), runEnded);
+
+const CONTROL_CHUNK_TYPES = new Set([
+  "trigger:turn-complete",
+  "trigger:upgrade-required",
+  "trigger:turn-start",
+  "trigger:turn-join",
+  "trigger:turn-handover",
+]);
+
+function isTurnMarkerChunk(chunk: unknown): boolean {
+  if (typeof chunk !== "object" || chunk === null) return false;
+  const type = (chunk as { type?: string }).type;
+  return type === "trigger:turn-start" || type === "trigger:turn-join";
+}
 
 function isControlChunk(chunk: unknown): boolean {
   if (typeof chunk !== "object" || chunk === null) return false;
@@ -414,6 +636,10 @@ export function mockChatAgent(
   const sessionOutState: TestSessionOutState = {
     chunks: [],
     listeners: new Set(),
+    records: [],
+    appendLatencyMs: options.outAppendLatencyMs,
+    pipeLingerMs: options.outPipeLingerMs,
+    omitTurnMarkers: options.omitTurnMarkers,
   };
 
   // Buffers that survive across harness method calls
@@ -429,7 +655,10 @@ export function mockChatAgent(
     metadata?: { id?: string; seqNum?: number }
   ) => Promise<void>;
   let closeSessionInput: ((sessionId: string) => void) | undefined;
+  let sendSignal: (name: string, payload: unknown) => void = () => {};
   let runSignal!: AbortController;
+
+  let channelDeliveryCounter = 0;
 
   // A latch that resolves every time `trigger:turn-complete` appears on the chat stream.
   // We use a shared pending promise and replace it after each completion.
@@ -455,7 +684,8 @@ export function mockChatAgent(
   let lastWrittenSnapshot: TranscriptSnapshotV2 | undefined;
   let seededReplayChunks: UIMessageChunk[] = [];
   let seededReplayPartial: UIMessage | undefined;
-  let seededSessionInMessages: UIMessage[] = [];
+  let seededReplayHandover: { steps: number; answeredId?: string } | undefined;
+  let seededSessionInTail: Array<UIMessage | SeededChannelDelivery | SeededStop> = [];
   const closeCalls: Array<{ sessionId: string; reason?: string }> = [];
   let failCloseCalls = 0;
 
@@ -486,15 +716,39 @@ export function mockChatAgent(
       settled,
       partial: seededReplayPartial,
       partialRaw: seededReplayPartial,
+      ...(seededReplayPartial && seededReplayHandover ? { handover: seededReplayHandover } : {}),
     } as never;
   });
 
   __setReplaySessionInTailImplForTests(async () => {
-    return seededSessionInMessages.map((message, i) => ({
-      message,
-      metadata: clientData,
-      seqNum: i + 1,
-    })) as never;
+    const messages: Array<{ message: UIMessage; metadata: unknown; seqNum: number }> = [];
+    const channelEvents: Array<{ channelEvent: unknown; metadata: unknown; seqNum: number }> = [];
+    const stops: number[] = [];
+    seededSessionInTail.forEach((entry, i) => {
+      if ("stop" in entry) {
+        stops.push(i + 1);
+      } else if ("channelEvent" in entry) {
+        channelEvents.push({
+          channelEvent: {
+            connectorId: entry.channelEvent.connectorId ?? DEFAULT_TEST_CONNECTOR_ID,
+            event: entry.channelEvent.event,
+            source: entry.channelEvent.source ?? "custom",
+            headers: entry.channelEvent.headers ?? {},
+            deliveryId: entry.channelEvent.deliveryId ?? `dlv_seeded_${i + 1}`,
+          },
+          metadata: clientData,
+          seqNum: i + 1,
+        });
+      } else {
+        messages.push({ message: entry, metadata: clientData, seqNum: i + 1 });
+      }
+    });
+    return {
+      messages,
+      channelEvents,
+      stops,
+      ...(seededSessionInTail.length > 0 ? { lastSeqNum: seededSessionInTail.length } : {}),
+    } as never;
   });
 
   // Install the session open override so `sessions.open(id)` returns a
@@ -596,10 +850,13 @@ export function mockChatAgent(
       }
     };
     closeSessionInput = drivers.sessions.in.close;
+    sendSignal = drivers.signals.send;
 
     // Record every chunk written to session.out, detect turn-complete.
     const listener = (chunk: unknown) => {
-      allRawChunks.push(chunk);
+      // The turn markers are bookkeeping for readers of `.out` (see
+      // `outRecords`); a test asserting the raw chunk sequence doesn't see them.
+      if (!isTurnMarkerChunk(chunk)) allRawChunks.push(chunk);
       if (!isControlChunk(chunk)) {
         allChunks.push(chunk as UIMessageChunk);
       }
@@ -670,6 +927,7 @@ export function mockChatAgent(
     const turnComplete = waitForTurnComplete();
     await sendSessionInput(sessionId, { kind: "message", payload });
     await turnComplete;
+    await settlePostTurnHooks(chatId, taskFinished);
     const rawChunks = allRawChunks.slice(before);
     const chunks = rawChunks.filter((c) => !isControlChunk(c)) as UIMessageChunk[];
     return { chunks, rawChunks };
@@ -713,6 +971,54 @@ export function mockChatAgent(
       });
     },
 
+    async sendWebhookAction(args) {
+      const deliveryId = args.deliveryId ?? `dlv_${++channelDeliveryCounter}`;
+      const turn = await sendPayloadAndWait({
+        chatId,
+        trigger: "action",
+        actionSource: "webhook",
+        action: {
+          type: args.type,
+          event: args.event,
+          source: args.source ?? "custom",
+          headers: args.headers ?? {},
+          deliveryId,
+          ...(args.externalDeliveryId ? { externalDeliveryId: args.externalDeliveryId } : {}),
+        },
+        metadata: clientData,
+      });
+      await settlePostTurnChannelEgress(chatId, taskFinished);
+      return turn;
+    },
+
+    async sendPendingChannelEvent(args) {
+      await harnessReady;
+      const seqBefore = sessionStreams.lastSeqNum(chatId, "in") ?? -1;
+      const deliveryId = args.deliveryId ?? `dlv_${++channelDeliveryCounter}`;
+      await sendSessionInput(sessionId, {
+        kind: "message",
+        payload: {
+          chatId,
+          trigger: "submit-message",
+          channelEvent: {
+            connectorId: args.connectorId ?? DEFAULT_TEST_CONNECTOR_ID,
+            event: args.event,
+            source: args.source ?? "custom",
+            headers: {},
+            deliveryId,
+          },
+          metadata: clientData,
+        },
+      });
+      const deadline = Date.now() + 5_000;
+      while ((sessionStreams.lastSeqNum(chatId, "in") ?? -1) <= seqBefore) {
+        if (Date.now() > deadline) {
+          throw new Error(`sendPendingChannelEvent: ${deliveryId} never landed on session.in`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
+
     async sendPendingMessage(message) {
       await harnessReady;
 
@@ -746,9 +1052,54 @@ export function mockChatAgent(
       }
     },
 
+    async sendChannelEvent(args) {
+      const deliveryId = args.deliveryId ?? `dlv_${++channelDeliveryCounter}`;
+      const turn = await sendPayloadAndWait({
+        chatId,
+        trigger: "submit-message",
+        channelEvent: {
+          connectorId: args.connectorId ?? DEFAULT_TEST_CONNECTOR_ID,
+          event: args.event,
+          source: args.source ?? "custom",
+          headers: args.headers ?? {},
+          deliveryId,
+          ...(args.externalDeliveryId ? { externalDeliveryId: args.externalDeliveryId } : {}),
+        },
+        metadata: clientData,
+      });
+      await settlePostTurnChannelEgress(chatId, taskFinished);
+      return turn;
+    },
+
+    async deliverChannelEvent(args) {
+      const deliveryId = args.deliveryId ?? `dlv_${++channelDeliveryCounter}`;
+      await sendPayloadAndWait({
+        chatId,
+        trigger: "submit-message",
+        channelEvent: {
+          connectorId: args.connectorId ?? DEFAULT_TEST_CONNECTOR_ID,
+          event: args.event,
+          source: args.source ?? "custom",
+          headers: args.headers ?? {},
+          deliveryId,
+          ...(args.externalDeliveryId ? { externalDeliveryId: args.externalDeliveryId } : {}),
+        },
+        metadata: clientData,
+      });
+      await settlePostTurnChannelEgress(chatId, taskFinished);
+    },
+
     async sendStop(message) {
       await harnessReady;
       await sendSessionInput(sessionId, { kind: "stop", message });
+    },
+
+    async sendSkewProtectionThresholdSignal(payload) {
+      await harnessReady;
+      sendSignal(SKEW_PROTECTION_THRESHOLD_SIGNAL, {
+        ...payload,
+        midTurnTasks: payload.midTurnTasks ?? [options.taskContext?.ctx?.task?.id ?? "test-task"],
+      });
     },
 
     async sendHandover(args) {
@@ -825,20 +1176,45 @@ export function mockChatAgent(
       seededReplayPartial = partial;
     },
 
-    seedSessionInTail(messages) {
-      seededSessionInMessages = messages;
+    seedSessionOutHandover(steps, answeredId) {
+      seededReplayHandover =
+        steps === undefined ? undefined : { steps, ...(answeredId ? { answeredId } : {}) };
+    },
+
+    seedSessionInTail(entries) {
+      seededSessionInTail = entries;
       // The seeded tail occupies seqNums 1..n of the channel, so anything sent
       // live afterwards has to continue above it.
-      if (messages.length > 0) {
-        sessionStreams.setLastSeqNum(sessionId, "in", messages.length);
+      if (entries.length > 0) {
+        sessionStreams.setLastSeqNum(sessionId, "in", entries.length);
       }
+    },
+
+    async deliverInput(chunk, seqNum) {
+      await harnessReady;
+      await sendSessionInput(sessionId, chunk, "in", { seqNum });
+    },
+
+    get outRecords() {
+      return sessionOutState.records ?? [];
+    },
+
+    onOutRecord(listener) {
+      const wrapped = () => {
+        const record = sessionOutState.records?.at(-1);
+        if (record) listener(record);
+      };
+      sessionOutState.listeners.add(wrapped);
+      return () => sessionOutState.listeners.delete(wrapped);
     },
 
     async deliverSessionInAtSeq(message, seqNum) {
       await harnessReady;
       await sendSessionInput(
         sessionId,
-        { kind: "message", payload: { chatId, trigger: "submit-message", message } },
+        "stop" in message
+          ? { kind: "stop", message: message.message }
+          : { kind: "message", payload: { chatId, trigger: "submit-message", message } },
         "in",
         { seqNum }
       );

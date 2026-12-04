@@ -16,6 +16,10 @@ The Trigger.dev MCP (Model Context Protocol) Server enables AI assistants to int
 - Monitor run details and list runs with filtering options
 - Query your data with TRQL and run built-in dashboard metrics
 
+<Note>
+  This page covers the CLI MCP server, which runs locally and can deploy and run your dev server.
+</Note>
+
 ## Installation
 
 The quickest way to get set up is the interactive installer:
@@ -53,6 +57,24 @@ Each client has a slightly different config format. Copy the snippet for your cl
 
     [View Claude Code MCP docs ↗](https://code.claude.com/docs/en/mcp)
   </Tab>
+  <Tab title="Codex CLI">
+    Install using the command line:
+
+    ```bash
+    npx trigger.dev@latest install-mcp --client openai-codex
+    ```
+
+    Or add this configuration to `~/.codex/config.toml`:
+
+    ```toml
+    [mcp_servers.trigger]
+    command = "npx"
+    args = ["trigger.dev@latest", "mcp"]
+    startup_timeout_sec = 30
+    ```
+
+    <Note>The `startup_timeout_sec = 30` is recommended. Codex defaults to 10 seconds, which may not be enough for `npx` to download the package on first run.</Note>
+  </Tab>
   <Tab title="Cursor">
     Install using the command line:
 
@@ -74,28 +96,6 @@ Each client has a slightly different config format. Copy the snippet for your cl
     ```
 
     [View Cursor MCP docs ↗](https://cursor.com/docs/context/mcp)
-  </Tab>
-  <Tab title="Windsurf">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client windsurf
-    ```
-
-    Or add this configuration to `~/.codeium/windsurf/mcp_config.json`:
-
-    ```json
-    {
-      "mcpServers": {
-        "trigger": {
-          "command": "npx",
-          "args": ["trigger.dev@latest", "mcp"]
-        }
-      }
-    }
-    ```
-
-    [View Windsurf MCP docs ↗](https://docs.windsurf.com/windsurf/cascade/mcp)
   </Tab>
   <Tab title="VS Code">
     Install using the command line:
@@ -121,51 +121,6 @@ Each client has a slightly different config format. Copy the snippet for your cl
 
     [View VS Code MCP docs ↗](https://code.visualstudio.com/docs/copilot/chat/mcp-servers)
   </Tab>
-  <Tab title="Zed">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client zed
-    ```
-
-    Or add this configuration to `~/.config/zed/settings.json`:
-
-    ```json
-    {
-      "context_servers": {
-        "trigger": {
-          "source": "custom",
-          "command": "npx",
-          "args": ["trigger.dev@latest", "mcp"]
-        }
-      }
-    }
-    ```
-
-    [View Zed context servers docs ↗](https://zed.dev/docs/ai/mcp)
-  </Tab>
-  <Tab title="Cline">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client cline
-    ```
-
-    Or add this configuration to `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`:
-
-    ```json
-    {
-      "mcpServers": {
-        "trigger": {
-          "command": "npx",
-          "args": ["trigger.dev@latest", "mcp"]
-        }
-      }
-    }
-    ```
-
-    [View Cline MCP docs ↗](https://docs.cline.bot/mcp/configuring-mcp-servers)
-  </Tab>
   <Tab title="Gemini CLI">
     Install using the command line:
 
@@ -185,69 +140,6 @@ Each client has a slightly different config format. Copy the snippet for your cl
       }
     }
     ```
-  </Tab>
-  <Tab title="AMP">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client amp
-    ```
-
-    Or add this configuration to `~/.config/amp/settings.json`:
-
-    ```json
-    {
-      "amp.mcpServers": {
-        "trigger": {
-          "command": "npx",
-          "args": ["trigger.dev@latest", "mcp"]
-        }
-      }
-    }
-    ```
-
-    [View Sourcegraph AMP MCP docs ↗](https://ampcode.com/manual#mcp)
-  </Tab>
-  <Tab title="Codex CLI">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client openai-codex
-    ```
-
-    Or add this configuration to `~/.codex/config.toml`:
-
-    ```toml
-    [mcp_servers.trigger]
-    command = "npx"
-    args = ["trigger.dev@latest", "mcp"]
-    startup_timeout_sec = 30
-    ```
-
-    <Note>The `startup_timeout_sec = 30` is recommended. Codex defaults to 10 seconds, which may not be enough for `npx` to download the package on first run.</Note>
-  </Tab>
-  <Tab title="Crush">
-    Install using the command line:
-
-    ```bash
-    npx trigger.dev@latest install-mcp --client crush
-    ```
-
-    Or add this configuration to `.crush.json` (project), `crush.json`, or `~/.config/crush/crush.json` (user). Files are loaded in priority order: `.crush.json` → `crush.json` → `$HOME/.config/crush/crush.json`.
-
-    ```json
-    {
-      "mcp": {
-        "trigger": {
-          "type": "stdio",
-          "command": "npx",
-          "args": ["trigger.dev@latest", "mcp"]
-        }
-      }
-    }
-    ```
-
-    [View Charm MCP docs ↗](https://github.com/charmbracelet/crush)
   </Tab>
   <Tab title="opencode">
     Install using the command line:
@@ -271,6 +163,112 @@ Each client has a slightly different config format. Copy the snippet for your cl
     ```
 
     [View opencode MCP docs ↗](https://opencode.ai/docs/mcp-servers/)
+  </Tab>
+  <Tab title="Zed">
+    Install using the command line:
+
+    ```bash
+    npx trigger.dev@latest install-mcp --client zed
+    ```
+
+    Or add this configuration to `~/.config/zed/settings.json`:
+
+    ```json
+    {
+      "context_servers": {
+        "trigger": {
+          "source": "custom",
+          "command": "npx",
+          "args": ["trigger.dev@latest", "mcp"]
+        }
+      }
+    }
+    ```
+
+    [View Zed context servers docs ↗](https://zed.dev/docs/ai/mcp)
+  </Tab>
+  <Tab title="Amp">
+    Install using the command line:
+
+    ```bash
+    npx trigger.dev@latest install-mcp --client amp
+    ```
+
+    Or add this configuration to `~/.config/amp/settings.json`:
+
+    ```json
+    {
+      "amp.mcpServers": {
+        "trigger": {
+          "command": "npx",
+          "args": ["trigger.dev@latest", "mcp"]
+        }
+      }
+    }
+    ```
+
+    [View Amp MCP docs ↗](https://ampcode.com/manual#mcp)
+  </Tab>
+  <Tab title="Cline">
+    Install using the command line:
+
+    ```bash
+    npx trigger.dev@latest install-mcp --client cline
+    ```
+
+    Or add this configuration to `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`:
+
+    ```json
+    {
+      "mcpServers": {
+        "trigger": {
+          "command": "npx",
+          "args": ["trigger.dev@latest", "mcp"]
+        }
+      }
+    }
+    ```
+
+    [View Cline MCP docs ↗](https://docs.cline.bot/mcp/configuring-mcp-servers)
+  </Tab>
+  <Tab title="Devin Desktop">
+    Add this configuration to `~/.config/devin/mcp_config.json`, or to `.devin/mcp_config.json` in your project to share it with your team:
+
+    ```json
+    {
+      "mcpServers": {
+        "trigger": {
+          "command": "npx",
+          "args": ["trigger.dev@latest", "mcp"]
+        }
+      }
+    }
+    ```
+
+    [View Devin Desktop MCP docs ↗](https://docs.devin.ai/desktop/devin-local/customizations)
+  </Tab>
+  <Tab title="Crush">
+    Install using the command line:
+
+    ```bash
+    npx trigger.dev@latest install-mcp --client crush
+    ```
+
+    Or add this configuration to `.crush.json` (project), `crush.json`, or `~/.config/crush/crush.json` (user). Files are loaded in priority order: `.crush.json` → `crush.json` → `$HOME/.config/crush/crush.json`.
+
+    ```json
+    {
+      "mcp": {
+        "trigger": {
+          "type": "stdio",
+          "command": "npx",
+          "args": ["trigger.dev@latest", "mcp"]
+        }
+      }
+    }
+    ```
+
+    [View Charm MCP docs ↗](https://github.com/charmbracelet/crush)
   </Tab>
   <Tab title="Ruler">
     Install using the command line:
@@ -299,7 +297,9 @@ After adding the config, restart your client. You should see a server named **tr
 
 ## Authentication
 
-The `search_docs` tool works without authentication. All other tools require you to be logged in via the [Trigger.dev CLI](/cli-login-commands). The first time you use an authenticated tool, your MCP client will prompt you to log in.
+The `search_docs` tool works without authentication, and so do the local-only tools `list_profiles`, `dev_server_status` and `stop_dev_server`. All other tools require you to be logged in via the [Trigger.dev CLI](/cli-login-commands). The first time you use an authenticated tool, your MCP client prompts you to log in.
+
+A login stops working after 7 days without use. The next authenticated tool call starts the login flow again. If your client supports confirmation prompts, it asks first. Then the browser opens, and the call continues once you approve. See [CLI login expiry](/cli-login-commands#login-expiry).
 
 <Accordion title="CLI Options">
 
@@ -310,7 +310,6 @@ The `install-mcp` command supports these options:
 - `-p, --project-ref <project ref>` — Scope the MCP server to a specific project
 - `-t, --tag <package tag>` — CLI package version to use (default: latest)
 - `--dev-only` — Restrict to the dev environment only
-- `--readonly` — Read-only mode. Hides write tools (`deploy`, `trigger_task`, `cancel_run`) so the AI cannot make changes to your account
 - `--yolo` — Install into all supported clients automatically
 - `--scope <scope>` — `user`, `project`, or `local`
 - `--client <clients...>` — Install into specific client(s)
@@ -341,17 +340,19 @@ Restrict to dev environment for a specific project:
 npx trigger.dev@latest install-mcp --dev-only --project-ref proj_abc123
 ```
 
-Read-only mode (prevents AI from deploying or triggering tasks):
-
-```bash
-npx trigger.dev@latest install-mcp --readonly
-```
-
 To add these options to a manual config, append them to the `args` array:
 
 ```json
 {
   "args": ["trigger.dev@latest", "mcp", "--dev-only", "--project-ref", "proj_abc123"]
+}
+```
+
+The `mcp` command also accepts `--readonly`, which hides the tools that write to your account (for example `deploy`, `trigger_task` and `cancel_run`) so the AI cannot make changes to it. It is only available as a manual config arg:
+
+```json
+{
+  "args": ["trigger.dev@latest", "mcp", "--readonly"]
 }
 ```
 

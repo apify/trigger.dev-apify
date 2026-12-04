@@ -26,14 +26,14 @@ yarn add @trigger.dev/sdk@latest
 
 ## Usage
 
-All `v3` functionality is provided through the `@trigger.dev/sdk` module. You can import the entire module or individual resources as needed.
+All functionality is provided through the `@trigger.dev/sdk` module. You can import the entire module or individual resources as needed.
 
 ```ts
 import { configure, runs } from "@trigger.dev/sdk";
 
 configure({
   // this is the default and if the `TRIGGER_SECRET_KEY` environment variable is set, can omit calling configure
-  secretKey: process.env["TRIGGER_SECRET_KEY"],
+  accessToken: process.env["TRIGGER_SECRET_KEY"],
 });
 
 async function main() {

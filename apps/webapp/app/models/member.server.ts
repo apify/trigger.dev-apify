@@ -1,4 +1,9 @@
-import type { Organization, OrgMember, Project } from "@trigger.dev/database";
+import type {
+  Organization,
+  OrgMember,
+  PrismaClientOrTransaction,
+  Project,
+} from "@trigger.dev/database";
 import { z } from "zod";
 import { Prisma as PrismaNamespace, type Prisma, prisma } from "~/db.server";
 import {
@@ -6,15 +11,30 @@ import {
   memberDevelopmentEnvironmentWhere,
 } from "./organization.server";
 import { customAlphabet } from "nanoid";
+import { isOrganizationJoinAllowed } from "~/services/accessPolicy.server";
+import { auditLogs } from "~/services/auditLogs/auditLogs.server";
+import { userActor } from "~/services/credentialFingerprints.server";
+import { enqueueAttioMemberSync } from "~/services/attio.server";
 import { logger } from "~/services/logger.server";
 import { getDefaultEnvironmentConcurrencyLimit } from "~/services/platform.v3.server";
 import { rbac } from "~/services/rbac.server";
+import { deleteMembership } from "./orgMember.server";
 import { ssoController } from "~/services/sso.server";
+import {
+  auditRoleName,
+  inviteAuditTarget,
+  memberAuditTarget,
+  recordMemberAuditEventInBackground,
+} from "./memberAudit.server";
 
 import { boundedIn } from "@trigger.dev/database";
 export const INVITE_NOT_FOUND = "Invite not found";
 const INVITE_BLOCKED_DIRECTORY_MANAGED =
   "Membership for this organization is managed by Directory Sync, so invites can't be accepted.";
+const INVITE_ROLE_UNAVAILABLE =
+  "This invite's role isn't available in the organization anymore. Ask for a new invite.";
+const INVITE_JOIN_FAILED =
+  "We couldn't finish adding you to the organization. Please try accepting the invite again.";
 export const ENV_SETUP_INCOMPLETE =
   "You joined the organization, but we couldn't finish setting up your development environments. Please try accepting the invite again, or contact support if this persists.";
 
@@ -22,6 +42,9 @@ export const ENV_SETUP_INCOMPLETE =
 export const MembershipSourceSchema = z.enum(["invite", "sso_jit", "directory_sync", "manual"]);
 
 export type MembershipSource = z.infer<typeof MembershipSourceSchema>;
+
+// Stored on OrgMember.joinMethod. "created" = the member who created the organization.
+export type OrgMemberJoinMethod = "created" | MembershipSource;
 
 /** Thrown when provisioning fails partway through; the membership is still valid. */
 export class DevEnvironmentProvisioningError extends Error {
@@ -48,6 +71,8 @@ export function isAcceptInviteFormError(error: unknown): error is Error {
     error instanceof Error &&
     (error.message === INVITE_NOT_FOUND ||
       error.message === ENV_SETUP_INCOMPLETE ||
+      error.message === INVITE_ROLE_UNAVAILABLE ||
+      error.message === INVITE_JOIN_FAILED ||
       error.message === INVITE_BLOCKED_DIRECTORY_MANAGED)
   );
 }
@@ -170,6 +195,8 @@ export async function inviteMembers({
   // (unique org+email) — skip it so one duplicate can't fail the batch, and
   // don't return it: callers email exactly what they created, and re-sending an
   // already-pending invite is the dedicated resend flow's job (its own cooldown).
+  // Looked up once, by the first event that needs it, after the invites are returned.
+  let invitedRoleName: Promise<string | null> | undefined;
   const created: Prisma.OrgMemberInviteGetPayload<{
     include: { organization: true; inviter: true };
   }>[] = [];
@@ -209,6 +236,29 @@ export async function inviteMembers({
         },
       });
       created.push(invite);
+      const invitedRoleId = invite.rbacRoleId;
+      if (invitedRoleId) {
+        recordMemberAuditEventInBackground(
+          async () => ({
+            category: "members",
+            action: "member.invited",
+            organizationId: org.id,
+            target: inviteAuditTarget(invite),
+            changes: {
+              role: await (invitedRoleName ??= auditRoleName(org.id, invitedRoleId)),
+            },
+          }),
+          { action: "member.invited", organizationId: org.id }
+        );
+      } else {
+        auditLogs.record({
+          category: "members",
+          action: "member.invited",
+          organizationId: org.id,
+          target: inviteAuditTarget(invite),
+          changes: null,
+        });
+      }
     } catch (error) {
       if (
         error instanceof PrismaNamespace.PrismaClientKnownRequestError &&
@@ -236,10 +286,27 @@ export async function getInviteFromToken({ token }: { token: string }) {
   });
 }
 
+// Invites match the address they were sent to, ignoring case. Don't use
+// Prisma's `equals` with `mode: "insensitive"` for this: it compiles to ILIKE,
+// so "_" and "%" in an address act as wildcards and `j_smith@` would match an
+// invite for `j.smith@`.
+function inviteEmailMatches(inviteEmail: string, userEmail: string) {
+  return inviteEmail.toLowerCase() === userEmail.toLowerCase();
+}
+
+async function findInviteIdsForEmail(client: PrismaClientOrTransaction, email: string) {
+  const rows = await client.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "OrgMemberInvite" WHERE lower("email") = ${email.toLowerCase()}
+  `;
+  return rows.map((row) => row.id);
+}
+
 export async function getUsersInvites({ email }: { email: string }) {
+  const inviteIds = await findInviteIdsForEmail(prisma, email);
+
   return await prisma.orgMemberInvite.findMany({
     where: {
-      email: { equals: email, mode: "insensitive" },
+      id: { in: boundedIn(inviteIds) },
       organization: {
         deletedAt: null,
       },
@@ -314,6 +381,7 @@ export async function provisionMemberDevelopmentEnvironments({
         project,
         member,
         maximumConcurrencyLimit,
+        createdBy: userActor(member.userId),
       });
 
       if (created) {
@@ -380,57 +448,100 @@ async function provisionInviteDevelopmentEnvironments(args: {
   }
 }
 
-async function assignInviteRbacRole({
-  userId,
+/**
+ * Writes the invite's role unless the member already has one assigned, and returns whether this call
+ * wrote it. If it can't be written, undoes a membership this request created and throws the message
+ * the invitee sees.
+ */
+async function writeInviteRole({
   organizationId,
   rbacRoleId,
-  onlyWhenUnassigned,
+  userId,
+  memberId,
+  membershipCreated,
 }: {
-  userId: string;
   organizationId: string;
   rbacRoleId: string;
-  onlyWhenUnassigned: boolean;
-}) {
-  try {
-    if (onlyWhenUnassigned) {
-      const currentRole = await rbac.getUserRole({ userId, organizationId });
-      if (currentRole !== null) {
-        return;
-      }
-    }
-
-    const roleResult = await rbac.setUserRole({
-      userId,
-      organizationId,
-      roleId: rbacRoleId,
-    });
-    if (!roleResult.ok) {
-      if (roleResult.code === "last_owner") {
-        logger.info("acceptInvite: kept last Owner, skipped RBAC role assignment", {
-          organizationId,
-          userId,
-          rbacRoleId,
-        });
-      } else {
-        logger.warn("acceptInvite: skipped RBAC role assignment", {
-          organizationId,
-          userId,
-          rbacRoleId,
-          reason: roleResult.error,
-        });
-      }
-    }
-  } catch (error) {
-    logger.error("acceptInvite: RBAC role assignment threw", {
-      organizationId,
-      userId,
-      rbacRoleId,
-      error:
-        error instanceof Error
-          ? { name: error.name, message: error.message, stack: error.stack }
-          : String(error),
-    });
+  userId: string;
+  memberId: string;
+  membershipCreated: boolean;
+}): Promise<boolean> {
+  const result = await rbac
+    .setUserRole({ userId, organizationId, roleId: rbacRoleId, onlyIfUnassigned: true })
+    .catch((error) => ({ ok: false as const, error: String(error), code: undefined }));
+  if (result.ok) {
+    return !result.kept;
   }
+
+  logger.warn("acceptInvite: couldn't assign the invite's role", {
+    organizationId,
+    userId,
+    rbacRoleId,
+    reason: result.error,
+  });
+  // Undone the way a removal does it (member lock, development keys rotated). A membership already
+  // removed needs no undo.
+  if (membershipCreated && result.code !== "not_a_member") {
+    await deleteMembership(memberId, organizationId).catch((error) =>
+      logger.error("acceptInvite: couldn't undo a membership whose role failed", {
+        organizationId,
+        userId,
+        error: String(error),
+      })
+    );
+  }
+  // "Ask for a new invite" only when the role really is gone; anything else is worth a retry.
+  const available = await isInviteRoleAvailable(organizationId, rbacRoleId).catch(() => true);
+  throw new Error(available ? INVITE_JOIN_FAILED : INVITE_ROLE_UNAVAILABLE);
+}
+
+/**
+ * Whether the invite's role can still be assigned, by the rules setUserRole applies: a built-in role
+ * the org's plan offers, or a custom role that still exists in the org. Always true without the
+ * plugin.
+ */
+async function isInviteRoleAvailable(organizationId: string, roleId: string): Promise<boolean> {
+  const systemRoles = await rbac.systemRoles(organizationId);
+  // Without the plugin no role is enforced, so none is unavailable.
+  if (!systemRoles) {
+    return true;
+  }
+  const builtIn = systemRoles.find((role) => role.id === roleId);
+  if (builtIn) {
+    return builtIn.available;
+  }
+  return (await rbac.allRoles(organizationId)).some((role) => role.id === roleId);
+}
+
+/**
+ * Records an invite's role as member.role_changed, for a request that wrote it but didn't consume
+ * the invite. No "before": the member just joined, and the legacy fallback they resolved to until
+ * the write was never theirs.
+ */
+function recordInviteRoleChange({
+  organizationId,
+  member,
+  rbacRoleId,
+}: {
+  organizationId: string;
+  member: { id: string; email: string };
+  rbacRoleId: string;
+}) {
+  recordMemberAuditEventInBackground(
+    async () => ({
+      category: "members",
+      action: "member.role_changed",
+      organizationId,
+      target: memberAuditTarget({ id: member.id, user: { email: member.email } }),
+      changes: {
+        role: {
+          before: null,
+          after: await auditRoleName(organizationId, rbacRoleId),
+        },
+      },
+    }),
+    { action: "member.role_changed", organizationId }
+  );
 }
 
 async function tryRecoverIncompleteInviteAccept({
@@ -483,6 +594,7 @@ async function tryRecoverIncompleteInviteAccept({
     projects: missingProjects,
     maximumConcurrencyLimit,
   });
+  await enqueueAttioMemberSync({ organizationId, userId: user.id });
 
   return {
     remainingInvites: await getUsersInvites({ email: user.email }),
@@ -499,10 +611,9 @@ export async function acceptInvite({
   inviteId: string;
   organizationId?: string;
 }) {
-  const invite = await prisma.orgMemberInvite.findFirst({
+  const found = await prisma.orgMemberInvite.findFirst({
     where: {
       id: inviteId,
-      email: { equals: user.email, mode: "insensitive" },
       organization: {
         deletedAt: null,
       },
@@ -515,6 +626,7 @@ export async function acceptInvite({
       },
     },
   });
+  const invite = found && inviteEmailMatches(found.email, user.email) ? found : null;
 
   if (!invite) {
     if (organizationId) {
@@ -537,6 +649,9 @@ export async function acceptInvite({
   if (membershipPolicy.isOk() && !membershipPolicy.value.manualMembershipAllowed) {
     throw new Error(INVITE_BLOCKED_DIRECTORY_MANAGED);
   }
+  if (!(await isOrganizationJoinAllowed({ organizationId: invite.organizationId }))) {
+    throw new Error(INVITE_NOT_FOUND);
+  }
 
   const maximumConcurrencyLimit = await getDefaultEnvironmentConcurrencyLimit(
     invite.organizationId,
@@ -552,14 +667,41 @@ export async function acceptInvite({
   });
 
   let membershipCreated = false;
+  const usingRbacPlugin = await rbac.isUsingPlugin();
 
   if (!member) {
+    // An explicit role outranks the invite's, so a role left over from an earlier membership would
+    // come back on rejoin (e.g. a former Owner re-invited without a role). Clear it before joining,
+    // and refuse the accept if that fails.
+    const cleared = await rbac.removeFormerMemberRoles({
+      userId: user.id,
+      organizationId: invite.organizationId,
+    });
+    if (!cleared.ok) {
+      logger.warn("acceptInvite: couldn't clear a former member's roles before joining", {
+        organizationId: invite.organizationId,
+        userId: user.id,
+        reason: cleared.error,
+      });
+      throw new Error(INVITE_JOIN_FAILED);
+    }
+    // Refuse before joining when the invite's role is no longer available (say after a plan
+    // change), so no membership exists that a concurrent accept could consume the invite for.
+    if (
+      invite.rbacRoleId &&
+      !(await isInviteRoleAvailable(invite.organizationId, invite.rbacRoleId))
+    ) {
+      throw new Error(INVITE_ROLE_UNAVAILABLE);
+    }
+
     try {
       member = await prisma.orgMember.create({
         data: {
           organizationId: invite.organizationId,
           userId: user.id,
           role: invite.role,
+          invitedById: invite.inviterId,
+          joinMethod: "invite" satisfies OrgMemberJoinMethod,
         },
       });
       membershipCreated = true;
@@ -584,23 +726,61 @@ export async function acceptInvite({
     }
   }
 
-  await provisionInviteDevelopmentEnvironments({
-    inviteId,
-    member,
-    organization: invite.organization,
-    projects: invite.organization.projects,
-    maximumConcurrencyLimit,
-  });
+  // Until the invite's role is written, the member resolves to the legacy fallback (Admin), so write
+  // it before environment setup, and never consume the invite without it. That's the request that
+  // created the membership, or one retrying an accept of this invite: a member who joined by invite
+  // while this invite still exists joined through it (an invite can't be sent to a member). A member
+  // who joined another way (e.g. SSO) keeps their role. Written only if no role is assigned yet, so
+  // a role an Owner set in the meantime stays, and only one request writes it.
+  const retryOfThisInvite =
+    !membershipCreated && member.joinMethod === ("invite" satisfies OrgMemberJoinMethod);
+  // The invite's role when this request wrote it, so this request records it.
+  const assignedRoleId =
+    usingRbacPlugin &&
+    invite.rbacRoleId &&
+    (membershipCreated || retryOfThisInvite) &&
+    (await writeInviteRole({
+      organizationId: invite.organizationId,
+      rbacRoleId: invite.rbacRoleId,
+      userId: user.id,
+      memberId: member.id,
+      membershipCreated,
+    }))
+      ? invite.rbacRoleId
+      : null;
+
+  try {
+    await provisionInviteDevelopmentEnvironments({
+      inviteId,
+      member,
+      organization: invite.organization,
+      projects: invite.organization.projects,
+      maximumConcurrencyLimit,
+    });
+  } catch (error) {
+    // The role written above stays, but this request won't reach the audit events below, and a
+    // retry finds it already in place. Record it now, as a role change.
+    if (assignedRoleId) {
+      recordInviteRoleChange({
+        organizationId: invite.organizationId,
+        member: { id: member.id, email: user.email },
+        rbacRoleId: assignedRoleId,
+      });
+    }
+    throw error;
+  }
 
   // Consume the invite only after development environments are provisioned so
   // a failed setup can be retried from /invites.
+  let inviteConsumed = false;
   try {
     await prisma.orgMemberInvite.delete({
       where: {
         id: inviteId,
-        email: { equals: user.email, mode: "insensitive" },
+        email: invite.email,
       },
     });
+    inviteConsumed = true;
   } catch (error) {
     if (
       !(error instanceof PrismaNamespace.PrismaClientKnownRequestError && error.code === "P2025")
@@ -609,16 +789,42 @@ export async function acceptInvite({
     }
   }
 
-  const remainingInvites = await getUsersInvites({ email: user.email });
-
-  if (invite.rbacRoleId) {
-    await assignInviteRbacRole({
-      userId: user.id,
-      organizationId: invite.organization.id,
-      rbacRoleId: invite.rbacRoleId,
-      onlyWhenUnassigned: !membershipCreated,
+  // The request that wrote the role records it: with invite.accepted when it consumed the invite,
+  // otherwise as a role change.
+  if (assignedRoleId && !inviteConsumed) {
+    recordInviteRoleChange({
+      organizationId: invite.organizationId,
+      member: { id: member.id, email: user.email },
+      rbacRoleId: assignedRoleId,
     });
   }
+
+  // Only the request that consumed the invite records it, with the invite's role when this request
+  // assigned it. A concurrent accept that assigns it instead records member.role_changed.
+  if (inviteConsumed) {
+    const accepted = {
+      category: "members",
+      action: "invite.accepted",
+      organizationId: invite.organizationId,
+      target: inviteAuditTarget(invite),
+    } as const;
+    if (assignedRoleId) {
+      recordMemberAuditEventInBackground(
+        async () => ({
+          ...accepted,
+          changes: { role: await auditRoleName(invite.organizationId, assignedRoleId) },
+        }),
+        { action: "invite.accepted", organizationId: invite.organizationId }
+      );
+    } else {
+      auditLogs.record(accepted);
+    }
+  }
+
+  // After the role is applied, also when an earlier attempt already created the membership.
+  await enqueueAttioMemberSync({ organizationId: invite.organizationId, userId: user.id });
+
+  const remainingInvites = await getUsersInvites({ email: user.email });
 
   // Deliberate re-admission clears any sticky-removal tombstone so this
   // membership isn't shadowed by a prior removal (best-effort; no-op in OSS).
@@ -638,10 +844,15 @@ export async function declineInvite({
 }) {
   return await prisma.$transaction(async (tx) => {
     //1. delete invite
+    const invite = await tx.orgMemberInvite.findFirst({ where: { id: inviteId } });
+    if (!invite || !inviteEmailMatches(invite.email, user.email)) {
+      throw new Error(INVITE_NOT_FOUND);
+    }
+
     const declinedInvite = await tx.orgMemberInvite.delete({
       where: {
         id: inviteId,
-        email: { equals: user.email, mode: "insensitive" },
+        email: invite.email,
       },
       include: {
         organization: true,
@@ -651,7 +862,7 @@ export async function declineInvite({
     //2. check for other invites
     const remainingInvites = await tx.orgMemberInvite.findMany({
       where: {
-        email: { equals: user.email, mode: "insensitive" },
+        id: { in: boundedIn(await findInviteIdsForEmail(tx, user.email)) },
       },
     });
 
@@ -711,6 +922,13 @@ export async function revokeInvite({
     where: {
       id: invite.id,
     },
+  });
+
+  auditLogs.record({
+    category: "members",
+    action: "invite.revoked",
+    organizationId: invite.organization.id,
+    target: inviteAuditTarget(invite),
   });
 
   return { email: invite.email, organization: invite.organization };
